@@ -326,13 +326,18 @@ def format_ticket_history_page(rows: list[sqlite3.Row], page: int, pages: int, t
     if not rows:
         return "История обращений пока пустая.", None
 
-    lines = ["<b>📚 История обращений</b>", f"Страница {page}/{pages} · всего: {total}", ""]
+    lines = [f"📚 История обращений: {total}", f"Страница {page}/{pages}", "", "Выберите обращение:"]
     keyboard_rows: list[list[InlineKeyboardButton]] = []
     for row in rows:
         name = " ".join(filter(None, [row["first_name"], row["last_name"]])).strip() or "Без имени"
-        status = "🟢 Открыто" if row["status"] == "open" else "⚪ Закрыто"
-        lines.append(f"<b>#{row['id']}</b> · {html.escape(name)} · {status} · сообщений: {row['messages_count']}")
-        keyboard_rows.append([InlineKeyboardButton(f"Открыть #{row['id']}", callback_data=f"historyticket:{row['id']}:{page}")])
+        status = str(row["status"])
+        icon = "🟢" if status == "open" else "⚪"
+        keyboard_rows.append([
+            InlineKeyboardButton(
+                f"{icon} #{row['id']} · {name[:18]} · {row['messages_count']} сообщ.",
+                callback_data=f"historyticket:{row['id']}",
+            )
+        ])
 
     nav_buttons: list[InlineKeyboardButton] = []
     if page > 1:
@@ -845,26 +850,15 @@ def format_subscription_events_page(rows: list[sqlite3.Row], page: int, pages: i
         return "Операций оформления и продления пока нет.", None
     labels = {"renewal": "🔄 Продление", "subscription": "🆕 Оформление"}
     status_labels = {"pending": "🕐 ожидает", "renewed": "✅ выполнено", "created": "✅ выполнено", "completed": "✅ выполнено", "rejected": "❌ отменено"}
-    lines = ["<b>📋 Оформления и продления</b>", f"Страница {page}/{pages} · всего: {total}"]
+    lines = [f"📋 Оформления и продления: {total}", f"Страница {page}/{pages}", "", "Выберите операцию:"]
     buttons: list[list[InlineKeyboardButton]] = []
     for row in rows:
         name = " ".join(filter(None, [row["first_name"], row["last_name"]])).strip() or "Без имени"
         kind = str(row["event_type"])
         status = str(row["status"])
-        kind_label = labels.get(kind, kind)
-        status_label = status_labels.get(status, status)
-        amounts = []
-        if row["price_rub"] is not None:
-            amounts.append(f"{row['price_rub']} ₽")
-        if row["stars_amount"] is not None:
-            amounts.append(f"{row['stars_amount']} ⭐")
-        price = " · ".join(amounts) or "сумма не указана"
-        lines.append(
-            f"<b>{html.escape(kind_label)} #{row['record_id']}</b> · {html.escape(status_label)}\n"
-            f"{html.escape(name)} · {price}"
-        )
+        icon = "🕐" if status == "pending" else "✅" if status in {"renewed", "created", "completed"} else "❌"
         buttons.append([InlineKeyboardButton(
-            f"Открыть #{row['record_id']} · {kind_label}",
+            f"{icon} {labels.get(kind, kind)} · {name[:18]} · {row['price_rub'] or '?'} ₽",
             callback_data=f"subevent:{row['source']}:{row['record_id']}:{page}",
         )])
     nav: list[InlineKeyboardButton] = []
@@ -1027,7 +1021,6 @@ def subscription_payment_choice_keyboard(months: int) -> InlineKeyboardMarkup:
     rows = [[InlineKeyboardButton("💰 С баланса", callback_data=f"subpay:balance:{months}")]]
     if STARS_PAYMENTS_ENABLED and STARS_PRICE_PER_MONTH > 0:
         rows.append([InlineKeyboardButton("⭐️ Tg Stars", callback_data=f"subpay:stars:{months}")])
-    rows.append([client_menu_button()])
     return InlineKeyboardMarkup(rows)
 
 
@@ -1170,14 +1163,6 @@ CLIENT_BUTTON_REFERRALS = "👥 Рефералы"
 CLIENT_BUTTON_CONNECTION_GUIDE = "📘 Инструкция по подключению"
 CLIENT_BUTTON_TICKET = "🆘 Обращения"
 
-CLIENT_MENU_ACTIONS = {
-    "subscription": CLIENT_BUTTON_SUBSCRIPTION,
-    "balance": CLIENT_BUTTON_BALANCE,
-    "guide": CLIENT_BUTTON_CONNECTION_GUIDE,
-    "support": CLIENT_BUTTON_TICKET,
-    "referrals": CLIENT_BUTTON_REFERRALS,
-}
-
 ADMIN_BUTTON_TICKETS = "📩 Обращения"
 ADMIN_BUTTON_RENEW_REQUESTS = "🧾 Заявки на продление"
 ADMIN_BUTTON_SUBSCRIPTION_REQUESTS = "🆕 Заявки на оформление"
@@ -1233,26 +1218,13 @@ ADMIN_MENU_ACTIONS = {
 }
 
 
-def client_main_keyboard() -> InlineKeyboardMarkup:
-    buttons = {
-        action: InlineKeyboardButton(label, callback_data=f"clientmenu:{action}")
-        for action, label in CLIENT_MENU_ACTIONS.items()
-    }
-    return InlineKeyboardMarkup(
-        [
-            [buttons["subscription"], buttons["balance"]],
-            [buttons["guide"]],
-            [buttons["support"], buttons["referrals"]],
-        ],
+def client_main_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [[CLIENT_BUTTON_SUBSCRIPTION], [CLIENT_BUTTON_BALANCE, CLIENT_BUTTON_REFERRALS], [CLIENT_BUTTON_CONNECTION_GUIDE, CLIENT_BUTTON_TICKET]],
+        resize_keyboard=True,
+        is_persistent=True,
+        input_field_placeholder="Выберите действие",
     )
-
-
-def client_menu_button() -> InlineKeyboardButton:
-    return InlineKeyboardButton("⬅️ В меню", callback_data="clientmenu:home")
-
-
-def client_return_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[client_menu_button()]])
 
 
 def balance_keyboard() -> InlineKeyboardMarkup:
@@ -1260,7 +1232,6 @@ def balance_keyboard() -> InlineKeyboardMarkup:
     if CRYPTO_TOPUP_ENABLED:
         buttons.append([InlineKeyboardButton("₿ Пополнить криптовалютой", callback_data="balance:crypto")])
     buttons.append([InlineKeyboardButton("⭐ Купить подписку за Stars", callback_data="starsbuy:start")])
-    buttons.append([client_menu_button()])
     return InlineKeyboardMarkup(buttons)
 
 
@@ -1268,7 +1239,6 @@ def subscription_purchase_keyboard(trial_available: bool) -> InlineKeyboardMarku
     buttons = [[InlineKeyboardButton("🛒 Купить подписку", callback_data="subscription:buy")]]
     if trial_available:
         buttons.append([InlineKeyboardButton("🎁 Получить тест на 1 день", callback_data="subscription:trial")])
-    buttons.append([client_menu_button()])
     return InlineKeyboardMarkup(buttons)
 
 

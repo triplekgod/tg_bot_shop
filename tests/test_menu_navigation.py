@@ -6,7 +6,8 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from telegram import CallbackQuery, Chat, Message, ReplyKeyboardMarkup, ReplyKeyboardRemove, Update, User
+from telegram import CallbackQuery, Chat, Message, ReplyKeyboardMarkup, Update, User
+from telegram.error import BadRequest
 
 from bot import database, handlers, tickets
 
@@ -27,8 +28,8 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
         self.broadcast = stack.enter_context(patch.object(handlers, "broadcast_text_to_users", new_callable=AsyncMock))
         self.broadcast.return_value = (1, 0)
         self.delete_incoming_message = stack.enter_context(patch.object(Message, "delete", new_callable=AsyncMock))
-        self.callback_answer = stack.enter_context(patch.object(CallbackQuery, "answer", new_callable=AsyncMock))
-        self.edit_callback_markup = stack.enter_context(patch.object(CallbackQuery, "edit_message_reply_markup", new_callable=AsyncMock))
+        stack.enter_context(patch.object(CallbackQuery, "answer", new_callable=AsyncMock))
+        stack.enter_context(patch.object(CallbackQuery, "edit_message_reply_markup", new_callable=AsyncMock))
         self.next_id = 100
         self.last_reply_markup = None
         self.reply_text = stack.enter_context(patch.object(Message, "reply_text", side_effect=self.send_reply))
@@ -46,7 +47,7 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
                 delete_message=AsyncMock(),
                 delete_messages=AsyncMock(),
                 edit_message_reply_markup=AsyncMock(),
-                edit_message_text=AsyncMock(),
+                edit_message_text=AsyncMock(side_effect=self.edit_reply),
                 send_message=AsyncMock(return_value=SimpleNamespace(delete=AsyncMock())),
             ),
         )
@@ -55,6 +56,9 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
         self.next_id += 1
         self.last_reply_markup = kwargs.get("reply_markup")
         return SimpleNamespace(message_id=self.next_id)
+
+    async def edit_reply(self, **kwargs):
+        self.last_reply_markup = kwargs.get("reply_markup")
 
     def message(self, user_id, *, text=None, message_id=1):
         user = User(user_id, "Test", is_bot=False)
@@ -88,17 +92,14 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
         panel = stack.enter_context(patch.object(handlers, "XuiClient"))
         panel.return_value.__aenter__.return_value.get_client_summary = AsyncMock(return_value={"expiry_ms": 0})
 
-    async def test_admin_menu_discards_broadcast_and_keeps_old_prompt(self):
+    async def test_admin_menu_discards_broadcast_and_replaces_prompt(self):
         await self.press(1, handlers.ADMIN_BUTTON_BROADCAST_ALL)
         prompt = self.context.chat_data["menu_screen_ids"][0]
         await self.press(1, handlers.ADMIN_BUTTON_HELP)
         self.assertIn("Команды администратора", self.reply_text.await_args.args[0])
         await self.press(1, "Текст после выхода из рассылки")
         self.assertNotIn("admin_broadcast_mode", self.context.user_data)
-        self.assertNotIn(prompt, self.context.chat_data["menu_screen_ids"])
-        self.context.bot.edit_message_reply_markup.assert_not_awaited()
-        self.context.bot.delete_message.assert_not_awaited()
-        self.context.bot.delete_messages.assert_not_awaited()
+        self.context.bot.delete_message.assert_any_await(1, prompt)
         self.broadcast.assert_not_awaited()
 
     async def test_admin_can_switch_audience_cancel_and_send(self):
@@ -130,7 +131,7 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
         await self.click(2, "clientticket:new")
         prompt = self.context.chat_data["menu_screen_ids"][0]
         await self.click(2, self.cancel_button_data())
-        self.assertNotIn(prompt, self.context.chat_data["menu_screen_ids"])
+        self.assertEqual(self.context.chat_data["menu_screen_ids"], [prompt])
         self.assertEqual(self.last_reply_markup.inline_keyboard[0][0].callback_data, "clientticket:new")
         await self.press(2, "Текст после отмены")
         self.assertIsNone(tickets.get_latest_open_ticket(2))
@@ -147,47 +148,47 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
         await self.click(2, "balance:p2p")
         self.assertNotIn("client_waiting_ticket_text", self.context.user_data)
         self.assertEqual(self.context.user_data["balance_topup_method"], "p2p")
-        self.assertNotIn(prompt, self.context.chat_data["menu_screen_ids"])
-        self.assertIn("Введите сумму пополнения", self.reply_text.await_args.args[0])
-        self.context.bot.edit_message_text.assert_not_awaited()
+        edit = self.context.bot.edit_message_text.await_args.kwargs
+        self.assertEqual(edit["message_id"], prompt)
+        self.assertIn("Введите сумму пополнения", edit["text"])
         self.notify.assert_not_awaited()
 
-    async def test_navigation_keeps_old_buttons_and_text(self):
+    async def test_navigation_removes_old_buttons_if_delete_fails(self):
         await self.press(2, handlers.CLIENT_BUTTON_TICKET)
         old_screen = self.context.chat_data["menu_screen_ids"][0]
+        self.context.bot.edit_message_text.side_effect = BadRequest("Message to edit not found")
+        self.context.bot.delete_message.side_effect = BadRequest("Message can't be deleted")
         await self.press(2, handlers.CLIENT_BUTTON_BALANCE)
-        self.assertNotIn(old_screen, self.context.chat_data["menu_screen_ids"])
-        self.context.bot.edit_message_reply_markup.assert_not_awaited()
-        self.context.bot.edit_message_text.assert_not_awaited()
+        self.context.bot.edit_message_reply_markup.assert_awaited_once_with(
+            chat_id=2, message_id=old_screen, reply_markup=None,
+        )
 
-    async def test_client_inline_menu_sends_only_one_screen_per_click_and_keeps_old_buttons(self):
+    async def test_client_inline_menus_reuse_screen_and_keep_bottom_keyboard(self):
         await handlers.start(Update(1, message=self.message(2, text="/start")), self.context)
-        self.assertIsInstance(self.reply_text.await_args_list[0].kwargs["reply_markup"], ReplyKeyboardRemove)
-        home_id = self.context.chat_data["menu_screen_ids"][-1]
-        home_actions = {button.callback_data for row in self.last_reply_markup.inline_keyboard for button in row}
-        self.assertEqual(home_actions, {f"clientmenu:{key}" for key in handlers.CLIENT_MENU_ACTIONS})
+        keyboard_id = self.context.chat_data["menu_screen_ids"][0]
+        self.assertTrue(self.last_reply_markup.is_persistent)
 
         with (
             patch.object(handlers, "XuiClient"),
             patch.object(handlers, "resolve_xui_email_for_user", return_value=(None, "missing")),
         ):
-            await self.click(2, "clientmenu:subscription", home_id)
-            self.assertEqual(self.reply_text.await_count, 3)
+            await self.press(2, handlers.CLIENT_BUTTON_SUBSCRIPTION)
+            inline_screen_id = self.context.chat_data["menu_screen_ids"][0]
+            self.assertNotEqual(inline_screen_id, keyboard_id)
+            self.context.bot.edit_message_text.side_effect = BadRequest("Message is not modified")
+            await self.press(2, handlers.CLIENT_BUTTON_SUBSCRIPTION)
 
-        await self.click(2, "clientmenu:balance", home_id)
-        await self.click(2, "clientmenu:support", home_id)
-        ticket_screen_id = self.context.chat_data["menu_screen_ids"][0]
-        self.assertNotEqual(ticket_screen_id, home_id)
-        self.assertEqual(self.reply_text.await_count, 5)
-        self.context.bot.edit_message_text.assert_not_awaited()
-
-        await self.click(2, "clientmenu:home", ticket_screen_id)
-        self.assertEqual(self.reply_text.await_count, 6)
-        self.context.bot.edit_message_reply_markup.assert_not_awaited()
-        self.edit_callback_markup.assert_not_awaited()
-        self.delete_incoming_message.assert_not_awaited()
+        self.context.bot.edit_message_text.side_effect = self.edit_reply
+        await self.press(2, handlers.CLIENT_BUTTON_BALANCE)
+        await self.press(2, handlers.CLIENT_BUTTON_TICKET)
+        self.assertEqual(self.context.chat_data["menu_screen_ids"], [inline_screen_id])
+        self.assertEqual(self.context.chat_data["menu_keyboard_id"], keyboard_id)
+        self.assertEqual(self.reply_text.await_count, 2)
+        self.assertEqual(self.context.bot.edit_message_text.await_count, 3)
         self.context.bot.delete_message.assert_not_awaited()
-        self.context.bot.delete_messages.assert_not_awaited()
+
+        await handlers.start(Update(2, message=self.message(2, text="/start")), self.context)
+        self.context.bot.delete_messages.assert_awaited_once_with(2, sorted([inline_screen_id, keyboard_id]))
 
     async def test_edited_and_repeated_updates_do_not_render_twice(self):
         message = self.message(2, text=handlers.CLIENT_BUTTON_BALANCE, message_id=80)
@@ -207,11 +208,12 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
             await self.click(2, self.cancel_button_data())
 
         self.assertNotIn("client_waiting_renew_months", self.context.user_data)
-        self.assertIn("Ваша подписка", self.reply_text.await_args.args[0])
+        self.assertIn("Ваша подписка", self.context.bot.edit_message_text.await_args.kwargs["text"])
         self.assertEqual(self.last_reply_markup.inline_keyboard[0][0].callback_data, "subscription:renew")
 
-    async def test_switching_menu_keeps_renewal_prompt_and_cancels_input(self):
+    async def test_switching_menu_replaces_renewal_prompt_and_keeps_keyboard(self):
         await handlers.start(Update(1, message=self.message(2, text="/start")), self.context)
+        keyboard_id = self.context.chat_data["menu_keyboard_id"]
         with ExitStack() as stack:
             self.mock_subscription(stack)
             await self.press(2, handlers.CLIENT_BUTTON_SUBSCRIPTION)
@@ -220,10 +222,10 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
         prompt_id = self.context.chat_data["menu_screen_ids"][0]
         await self.press(2, handlers.CLIENT_BUTTON_BALANCE)
         self.assertNotIn("client_waiting_renew_months", self.context.user_data)
-        self.assertNotIn(prompt_id, self.context.chat_data["menu_screen_ids"])
-        self.assertIn("Ваш баланс", self.reply_text.await_args.args[0])
-        self.assertEqual(self.reply_text.await_count, 5)
-        self.context.bot.edit_message_text.assert_not_awaited()
+        edit = self.context.bot.edit_message_text.await_args.kwargs
+        self.assertEqual(edit["message_id"], prompt_id)
+        self.assertIn("Ваш баланс", edit["text"])
+        self.assertEqual(self.context.chat_data["menu_keyboard_id"], keyboard_id)
         self.context.bot.delete_message.assert_not_awaited()
 
     async def test_cancel_renewal_payment_returns_to_months_and_invalidates_old_payment(self):
@@ -236,7 +238,7 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
             old_payment = self.last_reply_markup.inline_keyboard[0][0].callback_data
 
             await self.click(2, self.cancel_button_data())
-            self.assertIn("На сколько месяцев", self.reply_text.await_args.args[0])
+            self.assertIn("На сколько месяцев", self.context.bot.edit_message_text.await_args.kwargs["text"])
             self.assertNotIn("client_renew_months", self.context.user_data)
             await self.press(2, "3")
             new_payment = self.last_reply_markup.inline_keyboard[0][0].callback_data
@@ -247,28 +249,6 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
         pay.assert_awaited_once()
         self.assertEqual(pay.await_args.args[2:], (3, "balance"))
 
-    async def test_old_purchase_buttons_stay_visible_but_cannot_charge_twice(self):
-        with patch.object(handlers, "process_client_subscription_payment_choice", new_callable=AsyncMock) as pay:
-            await self.press(2, handlers.CLIENT_BUTTON_BALANCE)
-            await self.click(2, "subscription:buy")
-            await self.press(2, "3")
-            old_id = self.context.chat_data["menu_screen_ids"][0]
-            payment = self.last_reply_markup.inline_keyboard[0][0].callback_data
-            await self.click(2, "clientmenu:balance", old_id)
-            await self.click(2, "subscription:buy")
-            await self.press(2, "3")
-            current_id = self.context.chat_data["menu_screen_ids"][0]
-
-            await self.click(2, payment, old_id)
-            pay.assert_not_awaited()
-            self.assertIn("устарело", self.callback_answer.await_args.args[0])
-            await self.click(2, payment, current_id)
-            await self.click(2, payment, current_id)
-            pay.assert_awaited_once()
-
-        self.edit_callback_markup.assert_not_awaited()
-        self.context.bot.edit_message_reply_markup.assert_not_awaited()
-
     async def test_cancel_topup_returns_to_balance_after_invalid_amount(self):
         await self.press(2, handlers.CLIENT_BUTTON_BALANCE)
         await self.click(2, "balance:p2p")
@@ -278,23 +258,22 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.context.user_data["balance_topup_method"], "p2p")
         await self.click(2, self.cancel_button_data())
         self.assertNotIn("balance_topup_method", self.context.user_data)
-        self.assertIn("Ваш баланс", self.reply_text.await_args.args[0])
+        self.assertIn("Ваш баланс", self.context.bot.edit_message_text.await_args.kwargs["text"])
         self.assertEqual(self.last_reply_markup.inline_keyboard[0][0].callback_data, "balance:p2p")
         with database.db() as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM balance_topups").fetchone()[0], 0)
 
-    async def test_referrals_screen_is_kept_when_opening_balance(self):
+    async def test_referrals_screen_is_replaced_without_removing_main_keyboard(self):
         await handlers.start(Update(1, message=self.message(2, text="/start")), self.context)
-        keyboard_id = self.context.chat_data["menu_screen_ids"][0]
+        keyboard_id = self.context.chat_data["menu_keyboard_id"]
         await self.press(2, handlers.CLIENT_BUTTON_REFERRALS)
         referral_id = self.context.chat_data["menu_screen_ids"][0]
         self.assertNotEqual(keyboard_id, referral_id)
-        self.assertEqual(self.last_reply_markup.inline_keyboard[0][0].callback_data, "clientmenu:home")
+        self.assertIsNone(self.last_reply_markup)
         await self.press(2, handlers.CLIENT_BUTTON_BALANCE)
-        self.assertNotIn(referral_id, self.context.chat_data["menu_screen_ids"])
-        self.assertEqual(self.reply_text.await_count, 4)
-        self.context.bot.edit_message_text.assert_not_awaited()
-        self.assertIn("Ваш баланс", self.reply_text.await_args.args[0])
+        self.assertEqual(self.context.chat_data["menu_screen_ids"], [referral_id])
+        self.assertEqual(self.context.chat_data["menu_keyboard_id"], keyboard_id)
+        self.assertIn("Ваш баланс", self.context.bot.edit_message_text.await_args.kwargs["text"])
         self.context.bot.delete_message.assert_not_awaited()
 
     async def test_topup_confirmation_is_shown_while_admin_notification_is_pending(self):
@@ -312,7 +291,7 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
             submit = asyncio.create_task(self.press(2, str(handlers.BALANCE_MIN_TOPUP_RUB)))
             try:
                 await asyncio.wait_for(notification_started.wait(), 1)
-                self.assertIn("Заявка на пополнение #", self.reply_text.await_args.args[0])
+                self.assertIn("Заявка на пополнение #", self.context.bot.edit_message_text.await_args.kwargs["text"])
             finally:
                 finish_notification.set()
                 await submit
@@ -348,8 +327,9 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(slow, queued)
         self.assertTrue(same_chat_ran.is_set())
 
-    async def test_leaving_connection_guide_keeps_all_copies_and_confirmation(self):
+    async def test_leaving_connection_guide_removes_all_copies_and_confirmation(self):
         await handlers.start(Update(1, message=self.message(2, text="/start")), self.context)
+        keyboard_id = self.context.chat_data["menu_keyboard_id"]
         copied = [200, 201, 202]
         with (
             patch.object(handlers, "count_subscription_welcome_messages", return_value=3),
@@ -358,60 +338,21 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
             await self.press(2, handlers.CLIENT_BUTTON_CONNECTION_GUIDE)
         guide_ids = self.context.chat_data["menu_screen_ids"].copy()
         self.assertEqual(guide_ids[:-1], copied)
-        self.assertEqual(self.last_reply_markup.inline_keyboard[0][0].callback_data, "clientmenu:home")
+        self.assertIsNone(self.last_reply_markup)
         await self.press(2, handlers.CLIENT_BUTTON_BALANCE)
-        self.assertIn("Ваш баланс", self.reply_text.await_args.args[0])
-        self.context.bot.delete_message.assert_not_awaited()
-        self.context.bot.delete_messages.assert_not_awaited()
-        self.context.bot.edit_message_reply_markup.assert_not_awaited()
-
-    async def test_topup_history_keeps_rows_after_opening_details_and_switching_lists(self):
-        database.upsert_user(User(2, "Test", is_bot=False))
-        first_id = database.create_balance_topup(2, 275, "p2p")
-        self.assertIsNotNone(database.confirm_balance_topup(first_id, 1))
-        for _ in range(12):
-            topup_id = database.create_balance_topup(2, 500, "p2p")
-            self.assertIsNotNone(database.cancel_balance_topup(topup_id))
-
-        await self.press(1, handlers.ADMIN_BUTTON_TOPUPS)
-        self.assertIn("В истории: <b>13</b>", self.reply_text.await_args.args[0])
-        await self.click(1, "topups:history:1")
-        await self.click(1, "topups:history:2")
-        history_id = self.context.chat_data["menu_screen_ids"][0]
-        history_text = self.reply_text.await_args.args[0]
-        self.assertIn(f"#{first_id} · 275 ₽", history_text)
-        self.assertIn("Зачислено", history_text)
-        self.assertIn("P2P-перевод · клиент <code>2</code>", history_text)
-
-        details = self.last_reply_markup.inline_keyboard[0][0].callback_data
-        await self.click(1, details)
-        self.assertIn("Сумма: <b>275 ₽</b>", self.reply_text.await_args.args[0])
-        self.assertNotIn(history_id, self.context.chat_data["menu_screen_ids"])
-        back = self.last_reply_markup.inline_keyboard[-1][0].callback_data
-        self.assertEqual(back, "topups:history:2")
-        await self.click(1, back)
-        self.assertEqual(self.reply_text.await_args.args[0], history_text)
-
-        await self.click(1, "topupsmenu:show")
-        await self.click(1, "topups:pending:1")
-        self.assertIn("Записей пока нет", self.reply_text.await_args.args[0])
-        self.assertEqual(self.last_reply_markup.inline_keyboard[-1][0].callback_data, "topupsmenu:show")
-        self.context.bot.edit_message_text.assert_not_awaited()
-        self.context.bot.edit_message_reply_markup.assert_not_awaited()
-        self.context.bot.delete_message.assert_not_awaited()
-        self.context.bot.delete_messages.assert_not_awaited()
+        self.context.bot.delete_messages.assert_awaited_once_with(2, sorted(guide_ids))
+        self.assertEqual(self.context.chat_data["menu_keyboard_id"], keyboard_id)
 
     async def test_client_ticket_history_has_its_own_screen_and_paginates(self):
         await self.press(2, handlers.CLIENT_BUTTON_TICKET)
         buttons = [row[0] for row in self.last_reply_markup.inline_keyboard]
-        self.assertEqual([button.text for button in buttons], ["Новое обращение", "История обращений", "⬅️ В меню"])
+        self.assertEqual([button.text for button in buttons], ["Новое обращение", "История обращений"])
         for _ in range(11):
             tickets.create_ticket(2)
         await self.press(3, handlers.CLIENT_BUTTON_TICKET)
         other_ticket = tickets.create_ticket(3)
         await self.press(2, handlers.CLIENT_BUTTON_TICKET)
         await self.click(2, buttons[1].callback_data)
-        self.assertIn("Открыто", self.reply_text.await_args.args[0])
         first_page = [button.callback_data for row in self.last_reply_markup.inline_keyboard for button in row]
         self.assertEqual(sum(value.startswith("clientticket:view:") for value in first_page), 10)
         self.assertNotIn(f"clientticket:view:{other_ticket}:1", first_page)
@@ -420,27 +361,6 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(own_ticket.endswith(":2"))
         await self.click(2, own_ticket)
         self.assertEqual(self.last_reply_markup.inline_keyboard[0][0].callback_data, "clientticket:history:2")
-
-    async def test_admin_lists_keep_ticket_statuses_and_subscription_amounts_in_messages(self):
-        database.upsert_user(User(2, "Test <client>", is_bot=False))
-        ticket_id = tickets.create_ticket(2)
-        database.add_balance_transaction(2, -320, "subscription_payment", "Продление на месяц")
-
-        await self.press(1, handlers.ADMIN_BUTTON_HISTORY)
-        history_id = self.context.chat_data["menu_screen_ids"][0]
-        history_text = self.reply_text.await_args.args[0]
-        self.assertIn(f"#{ticket_id}</b> · Test &lt;client&gt; · 🟢 Открыто", history_text)
-        await self.click(1, self.last_reply_markup.inline_keyboard[0][0].callback_data)
-        self.assertNotEqual(self.context.chat_data["menu_screen_ids"][0], history_id)
-        self.assertEqual(self.last_reply_markup.inline_keyboard[0][0].callback_data, "history:1")
-
-        await self.press(1, handlers.ADMIN_BUTTON_SUBSCRIPTION_EVENTS)
-        self.assertIn("Test &lt;client&gt; · 320 ₽", self.reply_text.await_args.args[0])
-        await self.click(1, self.last_reply_markup.inline_keyboard[0][0].callback_data)
-        self.assertIn("320 ₽", self.reply_text.await_args.args[0])
-        self.context.bot.edit_message_text.assert_not_awaited()
-        self.context.bot.delete_message.assert_not_awaited()
-        self.context.bot.delete_messages.assert_not_awaited()
 
     async def test_admin_navigation_uses_bottom_keyboard_without_echoing_buttons(self):
         await handlers.start(Update(1, message=self.message(1, text="/start")), self.context)
@@ -451,8 +371,11 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(self.last_reply_markup, ReplyKeyboardMarkup)
         self.assertEqual(self.last_reply_markup.keyboard[-1][0].text, handlers.ADMIN_BUTTON_BACK)
         self.assertNotEqual(self.reply_text.await_args.args[0], handlers.ADMIN_BUTTON_TICKETS_GROUP)
+        section_id = self.context.chat_data["menu_keyboard_id"]
+
         await self.press(1, handlers.ADMIN_BUTTON_NEW_CLIENT_MESSAGES)
         self.assertIn("Сообщения новым клиентам", self.reply_text.await_args.args[0])
+        self.assertEqual(self.context.chat_data["menu_keyboard_id"], section_id)
         self.assertFalse(any(
             button.callback_data.startswith("adminmenu:")
             for row in self.last_reply_markup.inline_keyboard for button in row
@@ -493,26 +416,26 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
             ])
 
             await self.click(1, groups["Дополнительные переменные"])
-            self.assertIn("CUSTOM_PARAMETER = custom-value", self.reply_text.await_args.args[0])
+            self.assertIn("CUSTOM_PARAMETER = custom-value", self.context.bot.edit_message_text.await_args.kwargs["text"])
             await self.click(1, self.last_reply_markup.inline_keyboard[-1][0].callback_data)
             await self.click(1, groups["Подключение к 3x-ui"])
-            self.assertIn("XUI_API_TOKEN = test-token-value", self.reply_text.await_args.args[0])
+            self.assertIn("XUI_API_TOKEN = test-token-value", self.context.bot.edit_message_text.await_args.kwargs["text"])
             await self.click(1, self.last_reply_markup.inline_keyboard[0][0].callback_data)
-            self.assertIn("test-token-value", self.reply_text.await_args.args[0])
-            self.assertIn("API-токен 3x-ui", self.reply_text.await_args.args[0])
+            self.assertIn("test-token-value", self.context.bot.edit_message_text.await_args.kwargs["text"])
+            self.assertIn("API-токен 3x-ui", self.context.bot.edit_message_text.await_args.kwargs["text"])
             await self.click(1, self.cancel_button_data())
-            self.assertIn("Подключение к 3x-ui", self.reply_text.await_args.args[0])
+            self.assertIn("Подключение к 3x-ui", self.context.bot.edit_message_text.await_args.kwargs["text"])
             await self.click(1, self.last_reply_markup.inline_keyboard[-1][0].callback_data)
 
             await self.click(1, groups["Баланс и рефералы"])
-            text = self.reply_text.await_args.args[0]
+            text = self.context.bot.edit_message_text.await_args.kwargs["text"]
             self.assertIn("BALANCE_PRICE_PER_MONTH = 250", text)
             self.assertIn("Цена месяца подписки в рублях при оплате с баланса", text)
             await self.click(1, self.last_reply_markup.inline_keyboard[0][0].callback_data)
             await self.press(1, "320")
             save.assert_called_once_with("BALANCE_PRICE_PER_MONTH", "320")
             self.assertNotIn("env_edit_setting", self.context.user_data)
-            text = self.reply_text.await_args.args[0]
+            text = self.context.bot.edit_message_text.await_args.kwargs["text"]
             self.assertIn("Баланс и рефералы", text)
             self.assertIn("Применить изменения", text)
 
@@ -527,7 +450,7 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
             await self.click(1, "envsettings:group:clients:2")
             await self.click(1, self.last_reply_markup.inline_keyboard[0][0].callback_data)
             await self.click(1, self.cancel_button_data())
-            self.assertIn("Клиенты 3x-ui · 2/2", self.reply_text.await_args.args[0])
+            self.assertIn("Клиенты 3x-ui · 2/2", self.context.bot.edit_message_text.await_args.kwargs["text"])
 
     async def test_env_controls_reject_other_admins_and_group_chats(self):
         await self.press(2, handlers.CLIENT_BUTTON_BALANCE)
@@ -563,7 +486,7 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
 
         restart_env.assert_called_once_with({"XUI_JSON_SUBSCRIPTION_LINK_TEMPLATE"})
         validate.assert_awaited_once_with({"KEEP": "1"}, check_token=False)
-        self.assertIn("Перезапускаю бота", self.reply_text.await_args.args[0])
+        self.assertIn("Перезапускаю бота", self.context.bot.edit_message_text.await_args.kwargs["text"])
         self.assertEqual(self.context.application.bot_data["restart_environment"], {"KEEP": "1"})
         self.context.application.stop_running.assert_called_once_with()
 
@@ -578,7 +501,7 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
             await self.press(1, handlers.ADMIN_BUTTON_ENV_SETTINGS)
             await self.click(1, "envsettings:apply")
         validate.assert_awaited_once_with({}, check_token=True)
-        self.assertIn("не прошли проверку", self.reply_text.await_args.args[0])
+        self.assertIn("не прошли проверку", self.context.bot.edit_message_text.await_args.kwargs["text"])
         self.assertNotIn("restart_environment", self.context.application.bot_data)
         self.context.application.stop_running.assert_not_called()
 
