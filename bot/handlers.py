@@ -86,49 +86,41 @@ class MenuScreen:
     def message_ids(self) -> list[int]:
         return self.context.chat_data.get("menu_screen_ids", [])
 
-    async def track(self, message_id: int, replaced_keyboard_id: Optional[int] = None) -> None:
+    async def track(self, message_id: int, *, has_inline_buttons: bool = False) -> None:
         chat_data = self.context.chat_data
         previous_ids = self.message_ids
+        inline_ids = chat_data.setdefault("menu_inline_ids", set())
+        obsolete_inline_ids = set()
         if chat_data.get("menu_screen_update") == self.update.update_id:
             if message_id not in previous_ids:
                 previous_ids.append(message_id)
-            obsolete_ids = set()
         else:
             chat_data["menu_screen_ids"] = [message_id]
             chat_data["menu_screen_update"] = self.update.update_id
-            obsolete_ids = set(previous_ids)
+            obsolete_inline_ids = inline_ids - {message_id}
+            inline_ids.clear()
 
-        if replaced_keyboard_id is not None:
-            obsolete_ids.add(replaced_keyboard_id)
-            if replaced_keyboard_id in self.message_ids:
-                self.message_ids.remove(replaced_keyboard_id)
-        # Inline menus need the previous message that carries the bottom keyboard.
-        obsolete_ids.discard(chat_data.get("menu_keyboard_id"))
-        obsolete_ids.discard(message_id)
-        if 1 < len(obsolete_ids) <= 100:
+        if has_inline_buttons:
+            inline_ids.add(message_id)
+        else:
+            inline_ids.discard(message_id)
+
+        # Leave past messages in the chat and deactivate their inline buttons.
+        for previous_id in obsolete_inline_ids:
             try:
-                await self.context.bot.delete_messages(self.message.chat_id, sorted(obsolete_ids))
-                return
+                await self.context.bot.edit_message_reply_markup(
+                    chat_id=self.message.chat_id, message_id=previous_id, reply_markup=None,
+                )
             except TelegramError:
                 pass
-        for previous_id in obsolete_ids:
-            try:
-                await self.context.bot.delete_message(self.message.chat_id, previous_id)
-            except TelegramError:
-                # A message that is too old to delete can still lose its inline buttons.
-                try:
-                    await self.context.bot.edit_message_reply_markup(
-                        chat_id=self.message.chat_id, message_id=previous_id, reply_markup=None,
-                    )
-                except TelegramError:
-                    pass
 
     async def reply_text(self, text: str, **kwargs) -> None:
         chat_data = self.context.chat_data
         markup = kwargs.get("reply_markup")
+        has_inline_buttons = isinstance(markup, InlineKeyboardMarkup)
         inline_id = chat_data.get("menu_editable_id")
         if (
-            (markup is None or isinstance(markup, InlineKeyboardMarkup))
+            (markup is None or has_inline_buttons)
             and inline_id is not None
             and self.message_ids == [inline_id]
             and chat_data.get("menu_screen_update") != self.update.update_id
@@ -139,25 +131,24 @@ class MenuScreen:
                 )
             except BadRequest as exc:
                 if "message is not modified" in str(exc).lower():
-                    await self.track(inline_id)
+                    await self.track(inline_id, has_inline_buttons=has_inline_buttons)
                     return
                 # The old screen may have been deleted. Send a new one below.
             else:
-                await self.track(inline_id)
+                await self.track(inline_id, has_inline_buttons=has_inline_buttons)
                 return
 
         sent = await self.message.reply_text(text, **kwargs, do_quote=False)
-        replaced_keyboard_id = None
-        if isinstance(markup, ReplyKeyboardMarkup):
-            replaced_keyboard_id = chat_data.get("menu_keyboard_id")
-            chat_data["menu_keyboard_id"] = sent.message_id
-        chat_data["menu_editable_id"] = sent.message_id if markup is None or isinstance(markup, InlineKeyboardMarkup) else None
-        await self.track(sent.message_id, replaced_keyboard_id)
+        chat_data["menu_editable_id"] = sent.message_id if markup is None or has_inline_buttons else None
+        await self.track(sent.message_id, has_inline_buttons=has_inline_buttons)
 
     async def edit_text(self, *args, **kwargs) -> None:
         await self.update.callback_query.edit_message_text(*args, **kwargs)
         if self.message.message_id in self.message_ids:
-            await self.track(self.message.message_id)
+            await self.track(
+                self.message.message_id,
+                has_inline_buttons=isinstance(kwargs.get("reply_markup"), InlineKeyboardMarkup),
+            )
 
     def remove_menu_press(self) -> None:
         if self.message.chat.type == "private":
