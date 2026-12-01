@@ -3,7 +3,6 @@ from collections.abc import Awaitable
 from weakref import WeakValueDictionary
 
 from telegram import LinkPreviewOptions
-from telegram.error import BadRequest
 from telegram.ext import BaseUpdateProcessor
 
 from .backup import run_daily_backups
@@ -115,32 +114,11 @@ class MenuScreen:
                 pass
 
     async def reply_text(self, text: str, **kwargs) -> None:
-        chat_data = self.context.chat_data
-        markup = kwargs.get("reply_markup")
-        has_inline_buttons = isinstance(markup, InlineKeyboardMarkup)
-        inline_id = chat_data.get("menu_editable_id")
-        if (
-            (markup is None or has_inline_buttons)
-            and inline_id is not None
-            and self.message_ids == [inline_id]
-            and chat_data.get("menu_screen_update") != self.update.update_id
-        ):
-            try:
-                await self.context.bot.edit_message_text(
-                    chat_id=self.message.chat_id, message_id=inline_id, text=text, **kwargs,
-                )
-            except BadRequest as exc:
-                if "message is not modified" in str(exc).lower():
-                    await self.track(inline_id, has_inline_buttons=has_inline_buttons)
-                    return
-                # The old screen may have been deleted. Send a new one below.
-            else:
-                await self.track(inline_id, has_inline_buttons=has_inline_buttons)
-                return
-
         sent = await self.message.reply_text(text, **kwargs, do_quote=False)
-        chat_data["menu_editable_id"] = sent.message_id if markup is None or has_inline_buttons else None
-        await self.track(sent.message_id, has_inline_buttons=has_inline_buttons)
+        await self.track(
+            sent.message_id,
+            has_inline_buttons=isinstance(kwargs.get("reply_markup"), InlineKeyboardMarkup),
+        )
 
     async def edit_text(self, *args, **kwargs) -> None:
         await self.update.callback_query.edit_message_text(*args, **kwargs)
