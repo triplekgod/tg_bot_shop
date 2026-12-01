@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from telegram import CallbackQuery, Chat, Message, ReplyKeyboardMarkup, Update, User
+from telegram import CallbackQuery, Chat, Message, ReplyKeyboardMarkup, ReplyKeyboardRemove, Update, User
 
 from bot import database, handlers, tickets
 
@@ -27,8 +27,8 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
         self.broadcast = stack.enter_context(patch.object(handlers, "broadcast_text_to_users", new_callable=AsyncMock))
         self.broadcast.return_value = (1, 0)
         self.delete_incoming_message = stack.enter_context(patch.object(Message, "delete", new_callable=AsyncMock))
-        stack.enter_context(patch.object(CallbackQuery, "answer", new_callable=AsyncMock))
-        stack.enter_context(patch.object(CallbackQuery, "edit_message_reply_markup", new_callable=AsyncMock))
+        self.callback_answer = stack.enter_context(patch.object(CallbackQuery, "answer", new_callable=AsyncMock))
+        self.edit_callback_markup = stack.enter_context(patch.object(CallbackQuery, "edit_message_reply_markup", new_callable=AsyncMock))
         self.next_id = 100
         self.last_reply_markup = None
         self.reply_text = stack.enter_context(patch.object(Message, "reply_text", side_effect=self.send_reply))
@@ -95,9 +95,8 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Команды администратора", self.reply_text.await_args.args[0])
         await self.press(1, "Текст после выхода из рассылки")
         self.assertNotIn("admin_broadcast_mode", self.context.user_data)
-        self.context.bot.edit_message_reply_markup.assert_awaited_once_with(
-            chat_id=1, message_id=prompt, reply_markup=None,
-        )
+        self.assertNotIn(prompt, self.context.chat_data["menu_screen_ids"])
+        self.context.bot.edit_message_reply_markup.assert_not_awaited()
         self.context.bot.delete_message.assert_not_awaited()
         self.context.bot.delete_messages.assert_not_awaited()
         self.broadcast.assert_not_awaited()
@@ -153,40 +152,40 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
         self.context.bot.edit_message_text.assert_not_awaited()
         self.notify.assert_not_awaited()
 
-    async def test_navigation_removes_old_buttons_without_editing_text(self):
+    async def test_navigation_keeps_old_buttons_and_text(self):
         await self.press(2, handlers.CLIENT_BUTTON_TICKET)
         old_screen = self.context.chat_data["menu_screen_ids"][0]
         await self.press(2, handlers.CLIENT_BUTTON_BALANCE)
-        self.context.bot.edit_message_reply_markup.assert_awaited_once_with(
-            chat_id=2, message_id=old_screen, reply_markup=None,
-        )
+        self.assertNotIn(old_screen, self.context.chat_data["menu_screen_ids"])
+        self.context.bot.edit_message_reply_markup.assert_not_awaited()
         self.context.bot.edit_message_text.assert_not_awaited()
 
-    async def test_client_menus_send_new_messages_and_keep_bottom_keyboard(self):
+    async def test_client_inline_menu_sends_only_one_screen_per_click_and_keeps_old_buttons(self):
         await handlers.start(Update(1, message=self.message(2, text="/start")), self.context)
-        keyboard_id = self.context.chat_data["menu_screen_ids"][0]
-        self.assertTrue(self.last_reply_markup.is_persistent)
+        self.assertIsInstance(self.reply_text.await_args_list[0].kwargs["reply_markup"], ReplyKeyboardRemove)
+        home_id = self.context.chat_data["menu_screen_ids"][-1]
+        home_actions = {button.callback_data for row in self.last_reply_markup.inline_keyboard for button in row}
+        self.assertEqual(home_actions, {f"clientmenu:{key}" for key in handlers.CLIENT_MENU_ACTIONS})
 
         with (
             patch.object(handlers, "XuiClient"),
             patch.object(handlers, "resolve_xui_email_for_user", return_value=(None, "missing")),
         ):
-            await self.press(2, handlers.CLIENT_BUTTON_SUBSCRIPTION)
-            inline_screen_id = self.context.chat_data["menu_screen_ids"][0]
-            self.assertNotEqual(inline_screen_id, keyboard_id)
-            await self.press(2, handlers.CLIENT_BUTTON_SUBSCRIPTION)
+            await self.click(2, "clientmenu:subscription", home_id)
+            self.assertEqual(self.reply_text.await_count, 3)
 
-        await self.press(2, handlers.CLIENT_BUTTON_BALANCE)
-        await self.press(2, handlers.CLIENT_BUTTON_TICKET)
+        await self.click(2, "clientmenu:balance", home_id)
+        await self.click(2, "clientmenu:support", home_id)
         ticket_screen_id = self.context.chat_data["menu_screen_ids"][0]
-        self.assertNotEqual(ticket_screen_id, inline_screen_id)
+        self.assertNotEqual(ticket_screen_id, home_id)
         self.assertEqual(self.reply_text.await_count, 5)
         self.context.bot.edit_message_text.assert_not_awaited()
 
-        await handlers.start(Update(2, message=self.message(2, text="/start")), self.context)
-        self.context.bot.edit_message_reply_markup.assert_any_await(
-            chat_id=2, message_id=ticket_screen_id, reply_markup=None,
-        )
+        await self.click(2, "clientmenu:home", ticket_screen_id)
+        self.assertEqual(self.reply_text.await_count, 6)
+        self.context.bot.edit_message_reply_markup.assert_not_awaited()
+        self.edit_callback_markup.assert_not_awaited()
+        self.delete_incoming_message.assert_not_awaited()
         self.context.bot.delete_message.assert_not_awaited()
         self.context.bot.delete_messages.assert_not_awaited()
 
@@ -223,7 +222,7 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("client_waiting_renew_months", self.context.user_data)
         self.assertNotIn(prompt_id, self.context.chat_data["menu_screen_ids"])
         self.assertIn("Ваш баланс", self.reply_text.await_args.args[0])
-        self.assertEqual(self.reply_text.await_count, 4)
+        self.assertEqual(self.reply_text.await_count, 5)
         self.context.bot.edit_message_text.assert_not_awaited()
         self.context.bot.delete_message.assert_not_awaited()
 
@@ -248,6 +247,28 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
         pay.assert_awaited_once()
         self.assertEqual(pay.await_args.args[2:], (3, "balance"))
 
+    async def test_old_purchase_buttons_stay_visible_but_cannot_charge_twice(self):
+        with patch.object(handlers, "process_client_subscription_payment_choice", new_callable=AsyncMock) as pay:
+            await self.press(2, handlers.CLIENT_BUTTON_BALANCE)
+            await self.click(2, "subscription:buy")
+            await self.press(2, "3")
+            old_id = self.context.chat_data["menu_screen_ids"][0]
+            payment = self.last_reply_markup.inline_keyboard[0][0].callback_data
+            await self.click(2, "clientmenu:balance", old_id)
+            await self.click(2, "subscription:buy")
+            await self.press(2, "3")
+            current_id = self.context.chat_data["menu_screen_ids"][0]
+
+            await self.click(2, payment, old_id)
+            pay.assert_not_awaited()
+            self.assertIn("устарело", self.callback_answer.await_args.args[0])
+            await self.click(2, payment, current_id)
+            await self.click(2, payment, current_id)
+            pay.assert_awaited_once()
+
+        self.edit_callback_markup.assert_not_awaited()
+        self.context.bot.edit_message_reply_markup.assert_not_awaited()
+
     async def test_cancel_topup_returns_to_balance_after_invalid_amount(self):
         await self.press(2, handlers.CLIENT_BUTTON_BALANCE)
         await self.click(2, "balance:p2p")
@@ -268,10 +289,10 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
         await self.press(2, handlers.CLIENT_BUTTON_REFERRALS)
         referral_id = self.context.chat_data["menu_screen_ids"][0]
         self.assertNotEqual(keyboard_id, referral_id)
-        self.assertIsNone(self.last_reply_markup)
+        self.assertEqual(self.last_reply_markup.inline_keyboard[0][0].callback_data, "clientmenu:home")
         await self.press(2, handlers.CLIENT_BUTTON_BALANCE)
         self.assertNotIn(referral_id, self.context.chat_data["menu_screen_ids"])
-        self.assertEqual(self.reply_text.await_count, 3)
+        self.assertEqual(self.reply_text.await_count, 4)
         self.context.bot.edit_message_text.assert_not_awaited()
         self.assertIn("Ваш баланс", self.reply_text.await_args.args[0])
         self.context.bot.delete_message.assert_not_awaited()
@@ -337,7 +358,7 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
             await self.press(2, handlers.CLIENT_BUTTON_CONNECTION_GUIDE)
         guide_ids = self.context.chat_data["menu_screen_ids"].copy()
         self.assertEqual(guide_ids[:-1], copied)
-        self.assertIsNone(self.last_reply_markup)
+        self.assertEqual(self.last_reply_markup.inline_keyboard[0][0].callback_data, "clientmenu:home")
         await self.press(2, handlers.CLIENT_BUTTON_BALANCE)
         self.assertIn("Ваш баланс", self.reply_text.await_args.args[0])
         self.context.bot.delete_message.assert_not_awaited()
@@ -365,7 +386,7 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
         details = self.last_reply_markup.inline_keyboard[0][0].callback_data
         await self.click(1, details)
         self.assertIn("Сумма: <b>275 ₽</b>", self.reply_text.await_args.args[0])
-        self.context.bot.edit_message_reply_markup.assert_any_await(chat_id=1, message_id=history_id, reply_markup=None)
+        self.assertNotIn(history_id, self.context.chat_data["menu_screen_ids"])
         back = self.last_reply_markup.inline_keyboard[-1][0].callback_data
         self.assertEqual(back, "topups:history:2")
         await self.click(1, back)
@@ -376,13 +397,14 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Записей пока нет", self.reply_text.await_args.args[0])
         self.assertEqual(self.last_reply_markup.inline_keyboard[-1][0].callback_data, "topupsmenu:show")
         self.context.bot.edit_message_text.assert_not_awaited()
+        self.context.bot.edit_message_reply_markup.assert_not_awaited()
         self.context.bot.delete_message.assert_not_awaited()
         self.context.bot.delete_messages.assert_not_awaited()
 
     async def test_client_ticket_history_has_its_own_screen_and_paginates(self):
         await self.press(2, handlers.CLIENT_BUTTON_TICKET)
         buttons = [row[0] for row in self.last_reply_markup.inline_keyboard]
-        self.assertEqual([button.text for button in buttons], ["Новое обращение", "История обращений"])
+        self.assertEqual([button.text for button in buttons], ["Новое обращение", "История обращений", "⬅️ В меню"])
         for _ in range(11):
             tickets.create_ticket(2)
         await self.press(3, handlers.CLIENT_BUTTON_TICKET)

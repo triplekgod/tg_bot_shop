@@ -1027,6 +1027,7 @@ def subscription_payment_choice_keyboard(months: int) -> InlineKeyboardMarkup:
     rows = [[InlineKeyboardButton("💰 С баланса", callback_data=f"subpay:balance:{months}")]]
     if STARS_PAYMENTS_ENABLED and STARS_PRICE_PER_MONTH > 0:
         rows.append([InlineKeyboardButton("⭐️ Tg Stars", callback_data=f"subpay:stars:{months}")])
+    rows.append([client_menu_button()])
     return InlineKeyboardMarkup(rows)
 
 
@@ -1169,6 +1170,14 @@ CLIENT_BUTTON_REFERRALS = "👥 Рефералы"
 CLIENT_BUTTON_CONNECTION_GUIDE = "📘 Инструкция по подключению"
 CLIENT_BUTTON_TICKET = "🆘 Обращения"
 
+CLIENT_MENU_ACTIONS = {
+    "subscription": CLIENT_BUTTON_SUBSCRIPTION,
+    "balance": CLIENT_BUTTON_BALANCE,
+    "guide": CLIENT_BUTTON_CONNECTION_GUIDE,
+    "support": CLIENT_BUTTON_TICKET,
+    "referrals": CLIENT_BUTTON_REFERRALS,
+}
+
 ADMIN_BUTTON_TICKETS = "📩 Обращения"
 ADMIN_BUTTON_RENEW_REQUESTS = "🧾 Заявки на продление"
 ADMIN_BUTTON_SUBSCRIPTION_REQUESTS = "🆕 Заявки на оформление"
@@ -1224,17 +1233,26 @@ ADMIN_MENU_ACTIONS = {
 }
 
 
-def client_main_keyboard() -> ReplyKeyboardMarkup:
-    return ReplyKeyboardMarkup(
+def client_main_keyboard() -> InlineKeyboardMarkup:
+    buttons = {
+        action: InlineKeyboardButton(label, callback_data=f"clientmenu:{action}")
+        for action, label in CLIENT_MENU_ACTIONS.items()
+    }
+    return InlineKeyboardMarkup(
         [
-            [CLIENT_BUTTON_SUBSCRIPTION, CLIENT_BUTTON_BALANCE],
-            [CLIENT_BUTTON_CONNECTION_GUIDE],
-            [CLIENT_BUTTON_TICKET, CLIENT_BUTTON_REFERRALS],
+            [buttons["subscription"], buttons["balance"]],
+            [buttons["guide"]],
+            [buttons["support"], buttons["referrals"]],
         ],
-        resize_keyboard=True,
-        is_persistent=True,
-        input_field_placeholder="Выберите действие",
     )
+
+
+def client_menu_button() -> InlineKeyboardButton:
+    return InlineKeyboardButton("⬅️ В меню", callback_data="clientmenu:home")
+
+
+def client_return_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[client_menu_button()]])
 
 
 def balance_keyboard() -> InlineKeyboardMarkup:
@@ -1242,6 +1260,7 @@ def balance_keyboard() -> InlineKeyboardMarkup:
     if CRYPTO_TOPUP_ENABLED:
         buttons.append([InlineKeyboardButton("₿ Пополнить криптовалютой", callback_data="balance:crypto")])
     buttons.append([InlineKeyboardButton("⭐ Купить подписку за Stars", callback_data="starsbuy:start")])
+    buttons.append([client_menu_button()])
     return InlineKeyboardMarkup(buttons)
 
 
@@ -1249,6 +1268,7 @@ def subscription_purchase_keyboard(trial_available: bool) -> InlineKeyboardMarku
     buttons = [[InlineKeyboardButton("🛒 Купить подписку", callback_data="subscription:buy")]]
     if trial_available:
         buttons.append([InlineKeyboardButton("🎁 Получить тест на 1 день", callback_data="subscription:trial")])
+    buttons.append([client_menu_button()])
     return InlineKeyboardMarkup(buttons)
 
 
