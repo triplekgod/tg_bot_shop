@@ -120,14 +120,6 @@ class MenuScreen:
             has_inline_buttons=isinstance(kwargs.get("reply_markup"), InlineKeyboardMarkup),
         )
 
-    async def edit_text(self, *args, **kwargs) -> None:
-        await self.update.callback_query.edit_message_text(*args, **kwargs)
-        if self.message.message_id in self.message_ids:
-            await self.track(
-                self.message.message_id,
-                has_inline_buttons=isinstance(kwargs.get("reply_markup"), InlineKeyboardMarkup),
-            )
-
     def remove_menu_press(self) -> None:
         if self.message.chat.type == "private":
             # Rendering the screen need not wait for a separate Telegram request.
@@ -302,23 +294,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     if is_admin(user.id):
         await screen.reply_text(
-            "Панель техподдержки.\n\n"
-            "Нижнее меню открывает обращения, заявки, клиентов 3x-ui, статистику и рассылки.\n\n"
-            "Основные команды:\n"
-            "/tickets — открытые обращения\n"
-            "/history — история обращений\n"
-            "/subscriptionevents — оформления и продления\n"
-            "/renewals, /subscriptions — старые раздельные списки\n/submessages — сообщения, которые отправляются новым клиентам\n"
-            "/reply ID текст — ответить пользователю\n"
-            "/close ID — закрыть обращение\n"
-            "/stats — статистика\n"
-            "/renewticket TICKET_ID — продлить по заявке\n"
-            "/renew EMAIL DAYS [TICKET_ID] — продлить подписку 3x-ui\n"
-            "/subinfo EMAIL — информация о клиенте 3x-ui\n"
-            "/clients — список всех клиентов 3x-ui\n"
-            "/inbounds — список inbound\n"
-            "/updatemenus — отправить новое меню всем пользователям\n"
-            "/help — полный список команд",
+            "<b>Панель администратора</b>\n\n"
+            "Пополнения и операции с подписками находятся в разделе «Заявки». "
+            "Остальные разделы доступны в меню внизу.\n\n"
+            "/help — команды администратора",
+            parse_mode=ParseMode.HTML,
             reply_markup=admin_main_keyboard(),
         )
         return
@@ -328,7 +308,12 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     await screen.reply_text(
-        "Здравствуйте! Выберите действие в меню ниже.",
+        "<b>Личный кабинет</b>\n\n"
+        "<b>Подписка</b> — срок действия, ссылки и продление\n"
+        "<b>Баланс</b> — остаток и пополнение\n"
+        "<b>Инструкция по подключению</b> — настройка на устройстве\n"
+        "<b>Обращения</b> — связь с поддержкой",
+        parse_mode=ParseMode.HTML,
         reply_markup=client_main_keyboard(),
     )
 
@@ -1316,16 +1301,9 @@ async def finalize_subscription_ticket(update: Update, context: ContextTypes.DEF
 
     if update.callback_query and update.callback_query.message:
         try:
-            await update.callback_query.edit_message_text(
-                admin_text,
-                parse_mode=ParseMode.HTML,
-                reply_markup=None,
-            )
+            await update.callback_query.edit_message_reply_markup(reply_markup=None)
         except TelegramError:
-            try:
-                await update.callback_query.edit_message_reply_markup(reply_markup=None)
-            except TelegramError:
-                pass
+            pass
     await source_message.reply_text(admin_text, parse_mode=ParseMode.HTML, reply_markup=admin_main_keyboard())
 
 
@@ -1407,7 +1385,8 @@ async def show_client_subscription(screen: MenuScreen, user_id: int) -> None:
     expiry = format_xui_datetime(safe_int(summary.get("expiry_ms")))
     link_line = f"\n\n{links}" if links else "\n\n⚠️ Ссылка пока недоступна — обратитесь в поддержку."
     await screen.reply_text(
-        f"📄 Ваша подписка\nEmail: <code>{html.escape(xui_email)}</code>\nДействует до: <b>{html.escape(expiry)}</b>{link_line}",
+        f"<b>📄 Ваша подписка</b>\n\nДействует до: <b>{html.escape(expiry)}</b>\n"
+        f"Email: <code>{html.escape(xui_email)}</code>{link_line}",
         parse_mode=ParseMode.HTML,
         reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Продлить подписку", callback_data="subscription:renew")]]),
         link_preview_options=LinkPreviewOptions(is_disabled=True),
@@ -1430,8 +1409,8 @@ async def show_client_balance(screen: MenuScreen, user_id: int) -> None:
     if CRYPTO_TOPUP_ENABLED:
         topup_note = "Пополнение P2P и криптовалютой проверяет администратор."
     await screen.reply_text(
-        f"💰 Ваш баланс: <b>{balance_of(user_id)} ₽</b>\n\n"
-        f"{topup_note} После зачисления выберите срок подписки и оплатите её с баланса.",
+        f"💰 <b>Ваш баланс: {balance_of(user_id)} ₽</b>\n\n"
+        f"{topup_note}\nПосле зачисления баланс можно использовать для оплаты подписки.",
         parse_mode=ParseMode.HTML,
         reply_markup=balance_keyboard(),
     )
@@ -1439,7 +1418,8 @@ async def show_client_balance(screen: MenuScreen, user_id: int) -> None:
 
 async def show_client_tickets(screen: MenuScreen) -> None:
     await screen.reply_text(
-        "🆘 Обращения в поддержку",
+        "<b>🆘 Обращения в поддержку</b>\n\nСоздайте обращение или откройте предыдущую переписку.",
+        parse_mode=ParseMode.HTML,
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("Новое обращение", callback_data="clientticket:new")],
             [InlineKeyboardButton("История обращений", callback_data="clientticket:history:1")],
@@ -1458,13 +1438,19 @@ async def show_client_ticket_history(screen: MenuScreen, user_id: int, page: int
             (user_id, page_size, (page - 1) * page_size),
         ).fetchall()
 
-    buttons = [
-        [InlineKeyboardButton(
-            f"#{row['id']} — {'Открыто' if row['status'] == 'open' else 'Закрыто'}",
-            callback_data=f"clientticket:view:{row['id']}:{page}",
-        )]
-        for row in rows
-    ]
+    lines = ["<b>📚 История обращений</b>", ""]
+    buttons = []
+    if rows:
+        lines.extend([f"Всего: {total} · страница {page}/{pages}", ""])
+    else:
+        lines.append("Обращений пока нет.")
+    for row in rows:
+        ticket_id = row["id"]
+        status = "🟢 Открыто" if row["status"] == "open" else "⚪ Закрыто"
+        lines.append(f"<b>#{ticket_id}</b> · {status}")
+        buttons.append([InlineKeyboardButton(
+            f"Открыть #{ticket_id}", callback_data=f"clientticket:view:{ticket_id}:{page}",
+        )])
     navigation = []
     if page > 1:
         navigation.append(InlineKeyboardButton("⬅️", callback_data=f"clientticket:history:{page - 1}"))
@@ -1473,8 +1459,7 @@ async def show_client_ticket_history(screen: MenuScreen, user_id: int, page: int
     if navigation:
         buttons.append(navigation)
     buttons.append([InlineKeyboardButton("⬅️ К обращениям", callback_data="clientticket:menu")])
-    detail = f"Всего: {total} · страница {page}/{pages}" if rows else "Обращений пока нет."
-    await screen.reply_text(f"📚 История обращений\n\n{detail}", reply_markup=InlineKeyboardMarkup(buttons))
+    await screen.reply_text("\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(buttons))
 
 
 async def handle_client_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
@@ -2090,17 +2075,19 @@ async def handle_admin_direct_renewal_input(update: Update, context: ContextType
     return True
 
 
-def admin_management_keyboard() -> InlineKeyboardMarkup:
+async def show_admin_management(screen: MenuScreen, notice: str = "") -> None:
+    lines = ["<b>👑 Администраторы и уведомления</b>", ""]
     buttons = []
     for admin_id in get_admin_ids():
         admin = get_user(admin_id)
         name = " ".join(filter(None, [admin["first_name"], admin["last_name"]])) if admin else ""
-        label = f"{'👑 ' if is_super_admin(admin_id) else ''}{admin_id}"
-        if name:
-            label += f" · {name[:20]}"
-        buttons.append([InlineKeyboardButton(label, callback_data=f"adminsettings:{admin_id}")])
+        role = "Главный администратор" if is_super_admin(admin_id) else "Администратор"
+        lines.append(f"<code>{admin_id}</code> · {html.escape(name or role)}" + (f" · {role}" if name else ""))
+        buttons.append([InlineKeyboardButton(f"Настроить {admin_id}", callback_data=f"adminsettings:{admin_id}")])
     buttons.append([InlineKeyboardButton("➕ Добавить администратора", callback_data="adminsettings:add")])
-    return InlineKeyboardMarkup(buttons)
+    if notice:
+        lines.extend(["", notice])
+    await screen.reply_text("\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(buttons))
 
 
 def admin_notification_keyboard(admin_id: int) -> InlineKeyboardMarkup:
@@ -2185,7 +2172,18 @@ async def handle_admin_menu_button(
     if text in sections:
         section = sections[text]
         admin_id = update.effective_user.id if update.effective_user else None
-        await screen.reply_text("Выберите действие.", reply_markup=admin_section_keyboard(section, admin_id))
+        descriptions = {
+            "requests": "Пополнения баланса, покупки и продления подписок.",
+            "tickets": "Открытые обращения, история и сообщения для новых клиентов.",
+            "xui": "Состояние панели, входящие подключения и ручное продление.",
+            "clients": "Пользователи Telegram и клиенты панели 3x-ui.",
+            "service": "Рассылки, статистика и настройки бота.",
+        }
+        await screen.reply_text(
+            f"<b>{html.escape(text)}</b>\n\n{descriptions[section]}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=admin_section_keyboard(section, admin_id),
+        )
         return True
 
     if text in commands:
@@ -2207,7 +2205,7 @@ async def handle_admin_menu_button(
         if not is_super_admin(update.effective_user.id if update.effective_user else None):
             await screen.reply_text("Настройка администраторов доступна только главному администратору.")
             return True
-        await screen.reply_text("👑 Администраторы и уведомления", reply_markup=admin_management_keyboard())
+        await show_admin_management(screen)
         return True
 
     if text == ADMIN_BUTTON_TRIAL_SETTINGS:
@@ -2281,7 +2279,7 @@ async def handle_admin_message(update: Update, context: ContextTypes.DEFAULT_TYP
                 "INSERT OR IGNORE INTO admins(user_id, added_by, created_at) VALUES (?, ?, ?)",
                 (new_admin_id, admin.id, now_iso()),
             )
-        await message.reply_text(f"✅ Администратор {new_admin_id} добавлен.", reply_markup=admin_management_keyboard())
+        await show_admin_management(MenuScreen(update, context), f"✅ Администратор {new_admin_id} добавлен.")
         return
 
     broadcast_mode = context.user_data.get("admin_broadcast_mode")
@@ -2824,7 +2822,12 @@ async def users_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         f"{'🚫 ' if row['is_banned'] else '👤 '}{row['first_name'] or row['user_id']} · {row['user_id']}",
         callback_data=f"userdetail:{row['user_id']}",
     )] for row in rows]
-    await screen.reply_text("👤 Пользователи\nВыберите клиента:", reply_markup=InlineKeyboardMarkup(keyboard))
+    lines = ["<b>👤 Пользователи</b>", "Последние активные пользователи", ""]
+    for row in rows:
+        name = " ".join(filter(None, [row["first_name"], row["last_name"]])).strip() or "Без имени"
+        blocked = " · 🚫 заблокирован" if row["is_banned"] else ""
+        lines.append(f"{html.escape(name)} · <code>{row['user_id']}</code> · {row['balance']} ₽{blocked}")
+    await screen.reply_text("\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(keyboard))
 
 
 @require_admin
@@ -2884,45 +2887,63 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 @require_admin
 async def topups_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    screen = MenuScreen(update, context)
+    await show_topups_menu(MenuScreen(update, context))
+
+
+async def show_topups_menu(screen: MenuScreen) -> None:
     with db() as conn:
         pending_count = int(conn.execute("SELECT COUNT(*) FROM balance_topups WHERE status = 'pending'").fetchone()[0])
         history_count = int(conn.execute("SELECT COUNT(*) FROM balance_topups WHERE status != 'pending'").fetchone()[0])
     await screen.reply_text(
-        "💳 Пополнения\nВыберите список:",
+        f"<b>💳 Пополнения</b>\n\nТекущие: <b>{pending_count}</b>\nВ истории: <b>{history_count}</b>",
+        parse_mode=ParseMode.HTML,
         reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton(f"🕐 Текущие ({pending_count})", callback_data="topups:pending:1")],
-            [InlineKeyboardButton(f"🗂 История ({history_count})", callback_data="topups:history:1")],
+            [InlineKeyboardButton("🕐 Текущие", callback_data="topups:pending:1")],
+            [InlineKeyboardButton("🗂 История", callback_data="topups:history:1")],
         ]),
     )
+
+
+def topup_status_label(status: str) -> str:
+    return {"pending": "🕐 Ожидает проверки", "confirmed": "✅ Зачислено", "cancelled": "❌ Отменено"}.get(status, status)
+
+
+def topup_method_label(method: str) -> str:
+    return {"p2p": "P2P-перевод", "crypto": "Криптовалюта", "stars": "Telegram Stars"}.get(method, method)
 
 
 async def show_topups_page(screen: MenuScreen, kind: str, page: int) -> None:
     """Список текущих или завершённых заявок на пополнение для администратора."""
     kind = "pending" if kind == "pending" else "history"
-    page = max(1, page)
     where = "status = 'pending'" if kind == "pending" else "status != 'pending'"
     per_page = 12
     with db() as conn:
         total = int(conn.execute(f"SELECT COUNT(*) FROM balance_topups WHERE {where}").fetchone()[0])
+        pages = max(1, (total + per_page - 1) // per_page)
+        page = min(max(1, page), pages)
         rows = conn.execute(
             f"SELECT id, user_id, amount, method, status, created_at FROM balance_topups WHERE {where} ORDER BY id DESC LIMIT ? OFFSET ?",
             (per_page, (page - 1) * per_page),
         ).fetchall()
-    pages = max(1, (total + per_page - 1) // per_page)
-    page = min(page, pages)
     title = "🕐 Текущие пополнения" if kind == "pending" else "🗂 История пополнений"
-    if not rows:
-        await screen.reply_text(f"{title}\n\nЗаписей нет.")
-        return
-    status_icon = {"pending": "🕐", "confirmed": "✅", "cancelled": "❌"}
-    buttons = [
-        [InlineKeyboardButton(
-            f"{status_icon.get(str(row['status']), '•')} #{row['id']} · {row['amount']} ₽ · {row['method']} · {row['user_id']}",
-            callback_data=f"topupshow:{row['id']}",
-        )]
-        for row in rows
-    ]
+    lines = [f"<b>{title}</b>"]
+    buttons = []
+    if rows:
+        lines.append(f"Страница {page}/{pages} · всего: {total}")
+    else:
+        lines.append("\nЗаписей пока нет.")
+    for row in rows:
+        topup_id = row["id"]
+        status = html.escape(topup_status_label(str(row["status"])))
+        method = html.escape(topup_method_label(str(row["method"])))
+        created_at = html.escape(str(row["created_at"]).replace("T", " ", 1))
+        lines.append(
+            f"\n<b>#{topup_id} · {row['amount']} ₽</b> · {status}\n"
+            f"{method} · клиент <code>{row['user_id']}</code>\n{created_at}"
+        )
+        buttons.append([InlineKeyboardButton(
+            f"Открыть #{topup_id}", callback_data=f"topupshow:{topup_id}:{kind}:{page}",
+        )])
     nav = []
     if page > 1:
         nav.append(InlineKeyboardButton("⬅️", callback_data=f"topups:{kind}:{page - 1}"))
@@ -2931,7 +2952,7 @@ async def show_topups_page(screen: MenuScreen, kind: str, page: int) -> None:
     if nav:
         buttons.append(nav)
     buttons.append([InlineKeyboardButton("↩️ К спискам", callback_data="topupsmenu:show")])
-    await screen.reply_text(f"{title}\nСтраница {page}/{pages} · всего: {total}", reply_markup=InlineKeyboardMarkup(buttons))
+    await screen.reply_text("\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(buttons))
 
 
 @require_admin
@@ -3909,16 +3930,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if action == "topupsmenu":
         if not is_admin(user.id) or value != "show":
             return
-        with db() as conn:
-            pending_count = int(conn.execute("SELECT COUNT(*) FROM balance_topups WHERE status = 'pending'").fetchone()[0])
-            history_count = int(conn.execute("SELECT COUNT(*) FROM balance_topups WHERE status != 'pending'").fetchone()[0])
-        await screen.reply_text(
-            "💳 Пополнения\nВыберите список:",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton(f"🕐 Текущие ({pending_count})", callback_data="topups:pending:1")],
-                [InlineKeyboardButton(f"🗂 История ({history_count})", callback_data="topups:history:1")],
-            ]),
-        )
+        await show_topups_menu(screen)
         return
 
     if action == "topups":
@@ -4236,7 +4248,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await screen.reply_text("Настройка администраторов доступна только главному администратору.")
             return
         if value == "list":
-            await screen.reply_text("👑 Администраторы и уведомления", reply_markup=admin_management_keyboard())
+            await show_admin_management(screen)
             return
         if value == "add":
             context.user_data["admin_waiting_new_admin"] = True
@@ -4247,14 +4259,14 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             return
         if value == "canceladd":
             context.user_data.pop("admin_waiting_new_admin", None)
-            await screen.reply_text("Добавление администратора отменено.", reply_markup=admin_management_keyboard())
+            await show_admin_management(screen, "Добавление администратора отменено.")
             return
         try:
             target_admin_id = int(value)
         except ValueError:
             return
         if not is_admin(target_admin_id):
-            await screen.reply_text("Администратор не найден.", reply_markup=admin_management_keyboard())
+            await show_admin_management(screen, "Администратор не найден.")
             return
         await send_admin_notification_settings(screen, target_admin_id)
         return
@@ -4298,7 +4310,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         if not remove_admin(target_admin_id):
             await screen.reply_text("Нельзя удалить главного администратора или администратор уже удалён.")
             return
-        await screen.reply_text(f"Администратор {target_admin_id} удалён.", reply_markup=admin_management_keyboard())
+        await show_admin_management(screen, f"Администратор {target_admin_id} удалён.")
         return
 
     if action in {"userlink", "userdetail", "userban", "userbalance", "userref", "userprice", "userlogs", "userrenew", "userrenewmanual", "userrenewrequest", "userrenewrequestticket", "userdelete", "userdeletecancel"} and not is_admin(user.id):
@@ -4372,14 +4384,15 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     if action == "userrenewrequest":
+        target_raw, _, page_raw = value.partition(":")
         try:
-            target_user_id = int(value)
+            target_user_id, page = int(target_raw), int(page_raw or 1)
         except ValueError:
             return
         with db() as conn:
             rows = conn.execute(
                 """
-                SELECT r.ticket_id, r.days, r.months, r.status, t.created_at
+                SELECT r.ticket_id, r.days, r.status
                 FROM renewal_requests r
                 JOIN tickets t ON t.id = r.ticket_id
                 WHERE r.telegram_user_id = ? AND r.status NOT IN ('renewed', 'rejected')
@@ -4390,11 +4403,28 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         if not rows:
             await screen.reply_text("У пользователя нет незавершённых заявок на продление. Выберите «Продлить без заявки».")
             return
-        buttons = [
-            [InlineKeyboardButton(f"Заявка #{row['ticket_id']} · {row['days']} дн. · {row['status']}", callback_data=f"userrenewrequestticket:{target_user_id}:{row['ticket_id']}")]
-            for row in rows
-        ]
-        await screen.reply_text("Выберите заявку для продления:", reply_markup=InlineKeyboardMarkup(buttons))
+        per_page = 12
+        pages = (len(rows) + per_page - 1) // per_page
+        page = min(max(1, page), pages)
+        offset = (page - 1) * per_page
+        lines = ["<b>Заявки на продление</b>", f"Клиент: <code>{target_user_id}</code> · страница {page}/{pages}", ""]
+        buttons = []
+        for row in rows[offset:offset + per_page]:
+            ticket_id = row["ticket_id"]
+            status = "Ожидает обработки" if row["status"] == "pending" else html.escape(str(row["status"]))
+            lines.append(f"<b>#{ticket_id}</b> · {row['days']} дн. · {status}")
+            buttons.append([InlineKeyboardButton(
+                f"Открыть #{ticket_id}", callback_data=f"userrenewrequestticket:{target_user_id}:{ticket_id}",
+            )])
+        navigation = []
+        if page > 1:
+            navigation.append(InlineKeyboardButton("⬅️", callback_data=f"userrenewrequest:{target_user_id}:{page - 1}"))
+        if page < pages:
+            navigation.append(InlineKeyboardButton("➡️", callback_data=f"userrenewrequest:{target_user_id}:{page + 1}"))
+        if navigation:
+            buttons.append(navigation)
+        buttons.append([InlineKeyboardButton("⬅️ К продлению", callback_data=f"userrenew:{target_user_id}")])
+        await screen.reply_text("\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(buttons))
         return
 
     if action == "userrenewrequestticket":
@@ -4537,21 +4567,24 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         if not is_admin(user.id):
             await screen.reply_text("Просмотр пополнений доступен только администраторам.")
             return
+        topup_raw, _, origin = value.partition(":")
+        kind, _, page = origin.partition(":")
         try:
-            topup_id = int(value)
+            topup_id = int(topup_raw)
         except ValueError:
             return
         topup = get_balance_topup(topup_id)
         if not topup:
             await screen.reply_text("Заявка не найдена.")
             return
-        status_text = {"pending": "🕐 ожидает проверки", "confirmed": "✅ зачислено", "cancelled": "❌ отменено"}.get(str(topup["status"]), str(topup["status"]))
+        status = str(topup["status"])
+        status_text = html.escape(topup_status_label(status))
+        method = html.escape(topup_method_label(str(topup["method"])))
         client_profile = f'<a href="tg://user?id={topup["user_id"]}">Открыть профиль клиента</a> · <code>{topup["user_id"]}</code>'
         details = (
-            f"💳 Пополнение #{topup_id}\n"
-            f"Клиент: {client_profile}\nСумма: {topup['amount']} ₽\n"
-            f"Способ: {topup['method']}\nСтатус: {status_text}\n"
-            f"Создано: {topup['created_at']}"
+            f"<b>💳 Пополнение #{topup_id}</b>\n\n"
+            f"Сумма: <b>{topup['amount']} ₽</b>\nСтатус: {status_text}\nСпособ: {method}\n"
+            f"Клиент: {client_profile}\nСоздано: {html.escape(str(topup['created_at']).replace('T', ' ', 1))}"
         )
         if topup["confirmed_at"]:
             if topup["confirmed_by"]:
@@ -4559,11 +4592,16 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 admin_profile = f'<a href="tg://user?id={admin_id}">Открыть профиль администратора</a> · <code>{admin_id}</code>'
             else:
                 admin_profile = "автоматически"
-            details += f"\nОбработано: {topup['confirmed_at']} · администратор: {admin_profile}"
+            confirmed_at = html.escape(str(topup["confirmed_at"]).replace("T", " ", 1))
+            details += f"\nОбработано: {confirmed_at}\nАдминистратор: {admin_profile}"
+        buttons = list(balance_topup_confirm_keyboard(topup_id).inline_keyboard) if status == "pending" else []
+        if kind not in {"pending", "history"} or not page.isdecimal() or len(page) > 10:
+            kind, page = ("pending" if status == "pending" else "history"), "1"
+        buttons.append([InlineKeyboardButton("⬅️ К списку", callback_data=f"topups:{kind}:{page}")])
         await screen.reply_text(
             details,
             parse_mode=ParseMode.HTML,
-            reply_markup=balance_topup_confirm_keyboard(topup_id) if str(topup["status"]) == "pending" else None,
+            reply_markup=InlineKeyboardMarkup(buttons),
         )
         return
 
@@ -4592,7 +4630,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         rows, page, pages = list_open_tickets(page)
         total = count_open_tickets()
         text, keyboard = format_tickets_list_page(rows, page, pages, total)
-        await screen.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
+        await screen.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
 
     elif action == "history":
         try:
@@ -4602,11 +4640,12 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             return
         rows, page, pages, total = list_all_tickets(page)
         text, keyboard = format_ticket_history_page(rows, page, pages, total)
-        await screen.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
+        await screen.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
 
     elif action == "historyticket":
+        ticket_raw, _, page_raw = value.partition(":")
         try:
-            ticket_id = int(value)
+            ticket_id, page = int(ticket_raw), int(page_raw or 1)
         except ValueError:
             await screen.reply_text("Некорректный ID обращения.")
             return
@@ -4614,9 +4653,9 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         if not chunks:
             await screen.reply_text("Обращение не найдено.")
             return
-        await screen.edit_text(chunks[0], parse_mode=ParseMode.HTML)
-        for chunk in chunks[1:]:
-            await screen.reply_text(chunk, parse_mode=ParseMode.HTML)
+        back = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ К истории", callback_data=f"history:{page}")]])
+        for index, chunk in enumerate(chunks):
+            await screen.reply_text(chunk, parse_mode=ParseMode.HTML, reply_markup=back if index == len(chunks) - 1 else None)
 
     elif action == "ticket":
         try:
@@ -4629,7 +4668,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await screen.reply_text("Обращение не найдено.")
             return
         text, keyboard = detail
-        await screen.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
+        await screen.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
 
     elif action == "renewals":
         try:
@@ -4639,7 +4678,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             return
         rows, page, pages, total = list_renewal_requests(page)
         text, keyboard = format_renewal_requests_page(rows, page, pages, total)
-        await screen.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
+        await screen.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
 
     elif action == "subscriptions":
         try:
@@ -4649,7 +4688,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             return
         rows, page, pages, total = list_subscription_requests(page)
         text, keyboard = format_subscription_requests_page(rows, page, pages, total)
-        await screen.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
+        await screen.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
 
     elif action == "subevent":
         try:
@@ -4662,7 +4701,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         if not text:
             await screen.reply_text("Операция не найдена.")
             return
-        await screen.edit_text(
+        await screen.reply_text(
             text,
             parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ К списку", callback_data=f"subevents:{page}")]]),
@@ -4676,7 +4715,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             return
         rows, page, pages, total = list_subscription_events(page)
         text, keyboard = format_subscription_events_page(rows, page, pages, total)
-        await screen.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
+        await screen.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
 
     elif action == "submsgrecord":
         clear_subscription_welcome_messages()
@@ -4919,7 +4958,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await screen.reply_text("В 3x-ui не найдено клиентов.")
             return
         text, keyboard = format_xui_clients_page(clients, page)
-        await screen.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
+        await screen.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
 
     elif action == "reply":
         try:

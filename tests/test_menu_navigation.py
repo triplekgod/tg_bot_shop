@@ -344,6 +344,41 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
         self.context.bot.delete_messages.assert_not_awaited()
         self.context.bot.edit_message_reply_markup.assert_not_awaited()
 
+    async def test_topup_history_keeps_rows_after_opening_details_and_switching_lists(self):
+        database.upsert_user(User(2, "Test", is_bot=False))
+        first_id = database.create_balance_topup(2, 275, "p2p")
+        self.assertIsNotNone(database.confirm_balance_topup(first_id, 1))
+        for _ in range(12):
+            topup_id = database.create_balance_topup(2, 500, "p2p")
+            self.assertIsNotNone(database.cancel_balance_topup(topup_id))
+
+        await self.press(1, handlers.ADMIN_BUTTON_TOPUPS)
+        self.assertIn("В истории: <b>13</b>", self.reply_text.await_args.args[0])
+        await self.click(1, "topups:history:1")
+        await self.click(1, "topups:history:2")
+        history_id = self.context.chat_data["menu_screen_ids"][0]
+        history_text = self.reply_text.await_args.args[0]
+        self.assertIn(f"#{first_id} · 275 ₽", history_text)
+        self.assertIn("Зачислено", history_text)
+        self.assertIn("P2P-перевод · клиент <code>2</code>", history_text)
+
+        details = self.last_reply_markup.inline_keyboard[0][0].callback_data
+        await self.click(1, details)
+        self.assertIn("Сумма: <b>275 ₽</b>", self.reply_text.await_args.args[0])
+        self.context.bot.edit_message_reply_markup.assert_any_await(chat_id=1, message_id=history_id, reply_markup=None)
+        back = self.last_reply_markup.inline_keyboard[-1][0].callback_data
+        self.assertEqual(back, "topups:history:2")
+        await self.click(1, back)
+        self.assertEqual(self.reply_text.await_args.args[0], history_text)
+
+        await self.click(1, "topupsmenu:show")
+        await self.click(1, "topups:pending:1")
+        self.assertIn("Записей пока нет", self.reply_text.await_args.args[0])
+        self.assertEqual(self.last_reply_markup.inline_keyboard[-1][0].callback_data, "topupsmenu:show")
+        self.context.bot.edit_message_text.assert_not_awaited()
+        self.context.bot.delete_message.assert_not_awaited()
+        self.context.bot.delete_messages.assert_not_awaited()
+
     async def test_client_ticket_history_has_its_own_screen_and_paginates(self):
         await self.press(2, handlers.CLIENT_BUTTON_TICKET)
         buttons = [row[0] for row in self.last_reply_markup.inline_keyboard]
@@ -354,6 +389,7 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
         other_ticket = tickets.create_ticket(3)
         await self.press(2, handlers.CLIENT_BUTTON_TICKET)
         await self.click(2, buttons[1].callback_data)
+        self.assertIn("Открыто", self.reply_text.await_args.args[0])
         first_page = [button.callback_data for row in self.last_reply_markup.inline_keyboard for button in row]
         self.assertEqual(sum(value.startswith("clientticket:view:") for value in first_page), 10)
         self.assertNotIn(f"clientticket:view:{other_ticket}:1", first_page)
@@ -362,6 +398,27 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(own_ticket.endswith(":2"))
         await self.click(2, own_ticket)
         self.assertEqual(self.last_reply_markup.inline_keyboard[0][0].callback_data, "clientticket:history:2")
+
+    async def test_admin_lists_keep_ticket_statuses_and_subscription_amounts_in_messages(self):
+        database.upsert_user(User(2, "Test <client>", is_bot=False))
+        ticket_id = tickets.create_ticket(2)
+        database.add_balance_transaction(2, -320, "subscription_payment", "Продление на месяц")
+
+        await self.press(1, handlers.ADMIN_BUTTON_HISTORY)
+        history_id = self.context.chat_data["menu_screen_ids"][0]
+        history_text = self.reply_text.await_args.args[0]
+        self.assertIn(f"#{ticket_id}</b> · Test &lt;client&gt; · 🟢 Открыто", history_text)
+        await self.click(1, self.last_reply_markup.inline_keyboard[0][0].callback_data)
+        self.assertNotEqual(self.context.chat_data["menu_screen_ids"][0], history_id)
+        self.assertEqual(self.last_reply_markup.inline_keyboard[0][0].callback_data, "history:1")
+
+        await self.press(1, handlers.ADMIN_BUTTON_SUBSCRIPTION_EVENTS)
+        self.assertIn("Test &lt;client&gt; · 320 ₽", self.reply_text.await_args.args[0])
+        await self.click(1, self.last_reply_markup.inline_keyboard[0][0].callback_data)
+        self.assertIn("320 ₽", self.reply_text.await_args.args[0])
+        self.context.bot.edit_message_text.assert_not_awaited()
+        self.context.bot.delete_message.assert_not_awaited()
+        self.context.bot.delete_messages.assert_not_awaited()
 
     async def test_admin_navigation_uses_bottom_keyboard_without_echoing_buttons(self):
         await handlers.start(Update(1, message=self.message(1, text="/start")), self.context)
