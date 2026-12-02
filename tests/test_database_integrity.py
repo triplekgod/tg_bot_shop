@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, patch
 
 from telegram import Chat, Message, PreCheckoutQuery, SuccessfulPayment, Update, User
 
-from bot import database, handlers, tickets, xui
+from bot import database, handlers, reminders, tickets, xui
 
 
 class DatabaseIntegrityTests(unittest.IsolatedAsyncioTestCase):
@@ -25,6 +25,35 @@ class DatabaseIntegrityTests(unittest.IsolatedAsyncioTestCase):
     def enter_patch(self, patcher):
         self.addCleanup(patcher.stop)
         return patcher.start()
+
+    async def test_subscription_reminders_follow_expiry_and_persist_delivery_and_opt_out(self):
+        expiry = 1_800_000_000_000
+        day = reminders.DAY_MS
+        database.set_xui_link(10, "linked@example.test")
+        panel_rows = [
+            {"email": "Linked@Example.Test", "expiry_ms": expiry},
+            {"email": "panel@example.test", "tgId": "20.0", "expiry_ms": expiry},
+        ]
+        bot = SimpleNamespace(send_message=AsyncMock())
+        with patch.object(reminders, "XuiClient") as panel:
+            panel.return_value.__aenter__.return_value.list_clients = AsyncMock(return_value=panel_rows)
+            await reminders.send_due_subscription_reminders(bot, now_ms=expiry - 7 * day - 1)
+            bot.send_message.assert_not_awaited()
+            for days in (7, 3, 2, 1):
+                if days == 3:
+                    reminders.set_subscription_reminders(20, False)
+                if days == 1:
+                    reminders.set_subscription_reminders(20, True)
+                now = expiry - days * day
+                await reminders.send_due_subscription_reminders(bot, now_ms=now)
+                await reminders.send_due_subscription_reminders(bot, now_ms=now + 1)
+            await reminders.send_due_subscription_reminders(bot, now_ms=expiry)
+            panel_rows[0]["expiry_ms"] += 30 * day
+            await reminders.send_due_subscription_reminders(bot, now_ms=panel_rows[0]["expiry_ms"] - 7 * day)
+
+        calls = bot.send_message.await_args_list
+        self.assertEqual([call.kwargs["chat_id"] for call in calls], [10, 20, 10, 10, 10, 20, 10])
+        self.assertEqual(calls[-1].kwargs["reply_markup"].inline_keyboard[0][0].callback_data, "subscription:renew")
 
     async def test_confirm_topup_once_across_concurrent_connections(self):
         database.set_referrer(10, 20)

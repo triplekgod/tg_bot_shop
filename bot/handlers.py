@@ -7,6 +7,7 @@ from telegram.error import BadRequest
 from telegram.ext import BaseUpdateProcessor
 
 from .backup import run_daily_backups
+from .reminders import run_subscription_reminders, set_subscription_reminders
 from .config import *
 from .database import *
 from .env_settings import (
@@ -4332,7 +4333,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await screen.reply_text(f"Администратор {target_admin_id} удалён.", reply_markup=admin_management_keyboard())
         return
 
-    if action in {"userlink", "userdetail", "userban", "userbalance", "userref", "userprice", "userlogs", "userrenew", "userrenewmanual", "userrenewrequest", "userrenewrequestticket", "userdelete", "userdeletecancel"} and not is_admin(user.id):
+    if action in {"userlink", "userdetail", "userban", "userbalance", "userref", "userprice", "userlogs", "userrenew", "userrenewmanual", "userrenewrequest", "userrenewrequestticket", "userdelete", "userdeletecancel", "userreminders"} and not is_admin(user.id):
         await screen.reply_text("Это действие доступно только администраторам.")
         return
 
@@ -4479,6 +4480,13 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await screen.reply_text(f"Введите email клиента 3x-ui для пользователя {target_user_id}. Бот проверит его и запишет tgId в панель.", reply_markup=admin_main_keyboard())
         return
 
+    if action == "userreminders":
+        user_raw, _, enabled = value.partition(":")
+        if not user_raw.isdecimal() or enabled not in {"0", "1"}:
+            return
+        set_subscription_reminders(int(user_raw), enabled == "1")
+        action, value = "userdetail", user_raw
+
     if action == "userdetail":
         try:
             target_user_id = int(value)
@@ -4492,6 +4500,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         with db() as conn:
             ref = conn.execute("SELECT referrer_user_id FROM referrals WHERE referral_user_id = ?", (target_user_id,)).fetchone()
         username = f"@{target['username']}" if target['username'] else "без username"
+        reminders_enabled = bool(target["subscription_reminders_enabled"])
         email = get_xui_link(target_user_id) or "не привязан"
         price = user_monthly_price(target_user_id)
         subscription_line = "Подписка: не привязана"
@@ -4526,6 +4535,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 f"Email 3x-ui: {email}\n"
                 f"Статус: {'🚫 заблокирован' if target['is_banned'] else '✅ активен'}\n"
                 f"{subscription_line}\n"
+                f"Напоминания о продлении: {'включены' if reminders_enabled else 'выключены'}\n"
                 f"{online_line}\n{last_online_line}\n"
                 f"Баланс: {balance_of(target_user_id)} ₽\nЦена: {price} ₽/мес.\nРефералов: {count}\nЗаработано: {earned} ₽\n"
                 f"Пригласил: {ref['referrer_user_id'] if ref else 'нет'}")
@@ -4533,6 +4543,10 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             [InlineKeyboardButton("🔗 Привязать email", callback_data=f"userlink:{target_user_id}")],
             [InlineKeyboardButton("📥 Выгрузка логов", callback_data=f"userlogs:{target_user_id}")],
             [InlineKeyboardButton("🔄 Продлить подписку", callback_data=f"userrenew:{target_user_id}")],
+            [InlineKeyboardButton(
+                "🔕 Выключить напоминания" if reminders_enabled else "🔔 Включить напоминания",
+                callback_data=f"userreminders:{target_user_id}:{int(not reminders_enabled)}",
+            )],
             [InlineKeyboardButton("💰 Изменить баланс", callback_data=f"userbalance:{target_user_id}"), InlineKeyboardButton("🏷 Цена/мес.", callback_data=f"userprice:{target_user_id}")],
             [InlineKeyboardButton("👥 Изменить реферера", callback_data=f"userref:{target_user_id}")],
         ]
@@ -5178,13 +5192,17 @@ async def post_init(application: Application) -> None:
         except TelegramError as exc:
             logger.warning("Не удалось установить команды для админа %s: %s", admin_id, exc)
     application.bot_data["daily_backup_task"] = asyncio.create_task(run_daily_backups(application.bot))
+    application.bot_data["subscription_reminders_task"] = asyncio.create_task(run_subscription_reminders(application.bot))
 
 
-async def stop_daily_backups(application: Application) -> None:
-    task = application.bot_data.pop("daily_backup_task", None)
-    if task:
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+async def stop_background_tasks(application: Application) -> None:
+    tasks = []
+    for key in ("daily_backup_task", "subscription_reminders_task"):
+        task = application.bot_data.pop(key, None)
+        if task:
+            task.cancel()
+            tasks.append(task)
+    await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -5203,8 +5221,8 @@ def build_app() -> Application:
         .token(BOT_TOKEN)
         .concurrent_updates(ChatUpdateProcessor())
         .post_init(post_init)
-        .post_stop(stop_daily_backups)
-        .post_shutdown(stop_daily_backups)
+        .post_stop(stop_background_tasks)
+        .post_shutdown(stop_background_tasks)
         .build()
     )
 

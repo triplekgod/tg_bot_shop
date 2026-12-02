@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from telegram import CallbackQuery, Chat, Message, ReplyKeyboardMarkup, Update, User
 from telegram.error import BadRequest
 
-from bot import database, handlers, tickets
+from bot import database, handlers, reminders, tickets
 
 
 class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
@@ -19,7 +19,7 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(connection.close)
         stack = ExitStack()
         self.addCleanup(stack.close)
-        for module in (database, handlers, tickets):
+        for module in (database, handlers, reminders, tickets):
             stack.enter_context(patch.object(module, "db", return_value=connection))
         database.init_db()
         stack.enter_context(patch.object(handlers, "is_admin", side_effect=lambda user_id: user_id == 1))
@@ -393,6 +393,21 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("admin_broadcast_mode", self.context.user_data)
         self.reply_text.assert_awaited_once()
         self.context.bot.edit_message_text.assert_not_awaited()
+
+    async def test_admin_can_disable_and_enable_reminders_for_one_user(self):
+        database.upsert_user(User(2, "Client", is_bot=False))
+        await self.press(1, handlers.ADMIN_BUTTON_USERS)
+        await self.click(2, "userreminders:2:0")
+        self.assertTrue(database.get_user(2)["subscription_reminders_enabled"])
+
+        await self.click(1, "userdetail:2")
+        toggle = next(button for row in self.last_reply_markup.inline_keyboard for button in row
+                      if button.callback_data == "userreminders:2:0")
+        await self.click(1, toggle.callback_data)
+        self.assertFalse(database.get_user(2)["subscription_reminders_enabled"])
+        self.assertIn("Напоминания о продлении: выключены", self.context.bot.edit_message_text.await_args.kwargs["text"])
+        await self.click(1, "userreminders:2:1")
+        self.assertTrue(database.get_user(2)["subscription_reminders_enabled"])
 
     async def test_super_admin_can_edit_env_from_service_menu(self):
         with (

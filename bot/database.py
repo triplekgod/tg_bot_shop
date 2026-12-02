@@ -30,6 +30,7 @@ def init_db() -> None:
                 first_name TEXT,
                 last_name TEXT,
                 is_banned INTEGER NOT NULL DEFAULT 0,
+                subscription_reminders_enabled INTEGER NOT NULL DEFAULT 1,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -86,6 +87,14 @@ def init_db() -> None:
                 xui_email TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS subscription_reminders_sent (
+                user_id INTEGER NOT NULL,
+                email TEXT NOT NULL,
+                expiry_ms INTEGER NOT NULL,
+                days_before INTEGER NOT NULL,
+                PRIMARY KEY (user_id, email, expiry_ms, days_before)
             );
 
             CREATE TABLE IF NOT EXISTS renewal_requests (
@@ -216,6 +225,9 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_referrals_referrer ON referrals(referrer_user_id);
             """
         )
+        user_columns = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
+        if "subscription_reminders_enabled" not in user_columns:
+            conn.execute("ALTER TABLE users ADD COLUMN subscription_reminders_enabled INTEGER NOT NULL DEFAULT 1")
         # Миграция для уже созданных баз: старые версии бота могли создать
         # таблицу renewal_requests без полей подтверждения оплаты и отправки реквизитов.
         columns = {row[1] for row in conn.execute("PRAGMA table_info(renewal_requests)").fetchall()}
@@ -508,6 +520,7 @@ def delete_user_completely(user_id: int) -> bool:
         conn.execute("DELETE FROM balance_topups WHERE user_id = ?", (user_id,))
         conn.execute("DELETE FROM user_prices WHERE user_id = ?", (user_id,))
         conn.execute("DELETE FROM trial_subscriptions WHERE user_id = ?", (user_id,))
+        conn.execute("DELETE FROM subscription_reminders_sent WHERE user_id = ?", (user_id,))
         conn.execute("DELETE FROM xui_links WHERE telegram_user_id = ?", (user_id,))
         conn.execute("DELETE FROM users WHERE user_id = ?", (user_id,))
     return True
