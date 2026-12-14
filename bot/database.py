@@ -32,7 +32,8 @@ def init_db() -> None:
                 is_banned INTEGER NOT NULL DEFAULT 0,
                 subscription_reminders_enabled INTEGER NOT NULL DEFAULT 1,
                 created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
+                updated_at TEXT NOT NULL,
+                last_seen_at TEXT
             );
 
             CREATE TABLE IF NOT EXISTS admins (
@@ -244,6 +245,10 @@ def init_db() -> None:
         user_columns = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
         if "subscription_reminders_enabled" not in user_columns:
             conn.execute("ALTER TABLE users ADD COLUMN subscription_reminders_enabled INTEGER NOT NULL DEFAULT 1")
+        if "last_seen_at" not in user_columns:
+            conn.execute("ALTER TABLE users ADD COLUMN last_seen_at TEXT")
+            conn.execute("UPDATE users SET last_seen_at = updated_at")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_users_last_activity ON users(COALESCE(last_seen_at, updated_at) DESC, user_id DESC)")
         subscription_link_columns = {row[1] for row in conn.execute("PRAGMA table_info(user_subscriptions)")}
         if "display_name" not in subscription_link_columns:
             conn.execute("ALTER TABLE user_subscriptions ADD COLUMN display_name TEXT")
@@ -451,8 +456,8 @@ def upsert_user(user) -> bool:
     with db() as conn:
         inserted = conn.execute(
             """
-            INSERT INTO users(user_id, username, first_name, last_name, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO users(user_id, username, first_name, last_name, created_at, updated_at, last_seen_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(user_id) DO NOTHING
             """,
             (
@@ -460,6 +465,7 @@ def upsert_user(user) -> bool:
                 user.username,
                 user.first_name,
                 user.last_name,
+                timestamp,
                 timestamp,
                 timestamp,
             ),
@@ -478,6 +484,15 @@ def upsert_user(user) -> bool:
 def get_user(user_id: int) -> Optional[sqlite3.Row]:
     with db() as conn:
         return conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
+
+
+def mark_user_seen(user_id: int) -> None:
+    timestamp = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    with db() as conn:
+        conn.execute(
+            "UPDATE users SET last_seen_at = ? WHERE user_id = ? AND (last_seen_at IS NULL OR last_seen_at < ?)",
+            (timestamp, user_id, timestamp),
+        )
 
 
 def is_banned(user_id: int) -> bool:

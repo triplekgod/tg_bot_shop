@@ -503,6 +503,21 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Older client", self.context.bot.edit_message_text.await_args.kwargs["text"])
         self.assertNotIn("admin_lookup_user", self.context.user_data)
 
+    async def test_users_are_sorted_by_interactions_instead_of_admin_updates(self):
+        database.upsert_user(User(2, "Alice", is_bot=False))
+        database.upsert_user(User(3, "Bob", is_bot=False))
+        with database.db() as conn:
+            conn.execute("UPDATE users SET last_seen_at = '2026-01-01T10:00:00+00:00' WHERE user_id = 2")
+            conn.execute("UPDATE users SET last_seen_at = '2026-02-01T10:00:00+00:00' WHERE user_id = 3")
+        database.set_ban(2, True)
+        await self.press(1, handlers.ADMIN_BUTTON_USERS)
+        self.assertEqual(self.last_reply_markup.inline_keyboard[1][0].callback_data, "userdetail:3")
+
+        callback = CallbackQuery("activity", User(2, "Alice", is_bot=False), "chat", message=self.message(2), data="balance:p2p")
+        await handlers.record_user_activity(Update(999, callback_query=callback), self.context)
+        await self.press(1, handlers.ADMIN_BUTTON_USERS)
+        self.assertEqual(self.last_reply_markup.inline_keyboard[1][0].callback_data, "userdetail:2")
+
     async def test_super_admin_can_edit_env_from_service_menu(self):
         with (
             patch.object(tickets, "is_super_admin", return_value=True),

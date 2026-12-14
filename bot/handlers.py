@@ -4,7 +4,7 @@ from weakref import WeakValueDictionary
 
 from telegram import Bot, LinkPreviewOptions
 from telegram.error import BadRequest
-from telegram.ext import BaseUpdateProcessor
+from telegram.ext import BaseUpdateProcessor, TypeHandler
 
 from .backup import run_daily_backups
 from .crypto_pay import CryptoPayError, create_crypto_pay_invoice, reopen_crypto_pay_invoice, run_crypto_pay_checks
@@ -354,6 +354,12 @@ async def notify_super_admin_about_new_user(bot: Bot, user) -> None:
 def register_bot_user(update: Update, context: ContextTypes.DEFAULT_TYPE, user) -> None:
     if upsert_user(user) and SUPER_ADMIN_ID and not is_admin(user.id):
         context.application.create_task(notify_super_admin_about_new_user(context.bot, user), update=update)
+
+
+async def record_user_activity(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user, chat = update.effective_user, update.effective_chat
+    if user and chat and chat.type == "private" and (update.message or update.callback_query):
+        mark_user_seen(user.id)
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -3062,7 +3068,7 @@ async def users_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         rows = conn.execute(
             """
             SELECT user_id, first_name, is_banned FROM users
-            ORDER BY updated_at DESC, user_id DESC LIMIT 20
+            ORDER BY COALESCE(last_seen_at, updated_at) DESC, user_id DESC LIMIT 20
             """
         ).fetchall()
     keyboard = [[InlineKeyboardButton(
@@ -3070,7 +3076,7 @@ async def users_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         callback_data=f"userdetail:{row['user_id']}",
     )] for row in rows]
     keyboard.insert(0, [InlineKeyboardButton("🔎 Найти по Telegram ID", callback_data="userlookup:start")])
-    text = "Выберите пользователя из последних 20 или найдите его по Telegram ID." if rows else "Пользователей пока нет."
+    text = "Сверху те, кто недавно пользовался ботом. Для поиска по всему списку используйте Telegram ID." if rows else "Пользователей пока нет."
     await screen.reply_text(f"👥 Пользователи\n\n{text}", reply_markup=InlineKeyboardMarkup(keyboard))
 
 
@@ -5463,6 +5469,7 @@ def build_app() -> Application:
         .build()
     )
 
+    application.add_handler(TypeHandler(Update, record_user_activity), group=-2)
     application.add_handler(MessageHandler(filters.COMMAND, discard_input_on_command), group=-1)
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("help", help_command))
