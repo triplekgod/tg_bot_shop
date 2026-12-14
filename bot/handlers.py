@@ -7,6 +7,7 @@ from telegram.error import BadRequest
 from telegram.ext import BaseUpdateProcessor
 
 from .backup import run_daily_backups
+from .crypto_pay import CryptoPayError, create_crypto_pay_invoice, run_crypto_pay_checks
 from .reminders import run_subscription_reminders, set_subscription_reminders
 from .config import *
 from .database import *
@@ -69,7 +70,7 @@ class ChatUpdateProcessor(BaseUpdateProcessor):
             CLIENT_BUTTON_TICKET,
             CLIENT_BUTTON_CONNECTION_GUIDE,
             "🆘 Обращение",
-        } or callback in {"balance:p2p", "balance:crypto", "subscription:renew"} or (
+        } or callback in {"balance:p2p", "balance:crypto", "balance:crypto_pay", "subscription:renew"} or (
             isinstance(callback, str) and callback.startswith("clientticket:")
         )
         return navigation and not is_admin(user.id)
@@ -1461,6 +1462,8 @@ async def show_client_balance(screen: MenuScreen, user_id: int) -> None:
     topup_note = "Пополнение P2P проверяет администратор."
     if CRYPTO_TOPUP_ENABLED:
         topup_note = "Пополнение P2P и криптовалютой проверяет администратор."
+    if CRYPTO_PAY_API_TOKEN:
+        topup_note += " Через Crypto Pay баланс пополняется автоматически."
     await screen.reply_text(
         f"💰 Ваш баланс: <b>{balance_of(user_id)} ₽</b>\n\n"
         f"{topup_note} После зачисления выберите срок подписки и оплатите её с баланса.",
@@ -1600,6 +1603,20 @@ async def handle_client_menu_button(update: Update, context: ContextTypes.DEFAUL
             )
             return True
         method = str(context.user_data.pop("balance_topup_method"))
+        if method == "crypto_pay":
+            try:
+                topup_id, payment_url = await create_crypto_pay_invoice(user.id, amount)
+            except CryptoPayError:
+                logger.warning("Не удалось создать счёт Crypto Pay для пользователя %s", user.id)
+                await screen.reply_text("Не удалось выставить счёт. Попробуйте ещё раз через раздел «Баланс».", reply_markup=balance_keyboard())
+                return True
+            await screen.reply_text(
+                f"Пополнение #{topup_id} на <b>{amount} ₽</b>.\n\n"
+                "Оплатите счёт в Crypto Pay в течение 30 минут. Баланс пополнится автоматически.",
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Оплатить через Crypto Pay", url=payment_url)]]),
+            )
+            return True
         topup_id = create_balance_topup(user.id, amount, method)
         method_label = "криптовалютой" if method == "crypto" else "P2P"
 
@@ -3924,7 +3941,10 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         context.user_data.pop("client_renew_months", None)
 
     if action == "balance":
-        if value not in {"p2p", "crypto"}:
+        if value not in {"p2p", "crypto", "crypto_pay"}:
+            return
+        if value == "crypto_pay" and (not CRYPTO_PAY_API_TOKEN or is_banned(user.id)):
+            await screen.reply_text("Пополнение через Crypto Pay сейчас недоступно.")
             return
         if value == "crypto" and not CRYPTO_TOPUP_ENABLED:
             await screen.reply_text("Криптопополнение сейчас отключено.")
@@ -3977,6 +3997,9 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         if not topup or str(topup["status"]) != "pending":
             await screen.reply_text("Заявка уже обработана или не найдена.")
             return
+        if topup["method"] == "crypto_pay":
+            await screen.reply_text("Реквизиты для этого счёта выдаёт Crypto Pay.")
+            return
         context.user_data["admin_sending_balance_details_topup_id"] = topup_id
         await screen.reply_text(
             f"Отправьте реквизиты для пополнения #{topup_id}. Это сообщение будет переслано клиенту {topup['user_id']}.\nДля отмены используйте /cancel.",
@@ -3992,6 +4015,9 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         topup = get_balance_topup(topup_id)
         if not topup or int(topup["user_id"]) != user.id or str(topup["status"]) != "pending":
             await screen.reply_text("Заявка на пополнение не найдена или уже обработана.")
+            return
+        if topup["method"] == "crypto_pay":
+            await screen.reply_text("Оплата по этому счёту проверяется автоматически.")
             return
         for admin_id in get_admin_ids_for_notification("payments"):
             try:
@@ -4591,11 +4617,14 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await screen.reply_text("Заявка не найдена.")
             return
         status_text = {"pending": "🕐 ожидает проверки", "confirmed": "✅ зачислено", "cancelled": "❌ отменено"}.get(str(topup["status"]), str(topup["status"]))
+        is_crypto_pay = topup["method"] == "crypto_pay"
+        if is_crypto_pay and topup["status"] == "pending":
+            status_text = "🕐 ожидает оплаты в Crypto Pay"
         client_profile = f'<a href="tg://user?id={topup["user_id"]}">Открыть профиль клиента</a> · <code>{topup["user_id"]}</code>'
         details = (
             f"💳 Пополнение #{topup_id}\n"
             f"Клиент: {client_profile}\nСумма: {topup['amount']} ₽\n"
-            f"Способ: {topup['method']}\nСтатус: {status_text}\n"
+            f"Способ: {'Crypto Pay' if is_crypto_pay else topup['method']}\nСтатус: {status_text}\n"
             f"Создано: {topup['created_at']}"
         )
         if topup["confirmed_at"]:
@@ -4608,7 +4637,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await screen.reply_text(
             details,
             parse_mode=ParseMode.HTML,
-            reply_markup=balance_topup_confirm_keyboard(topup_id) if str(topup["status"]) == "pending" else None,
+            reply_markup=balance_topup_confirm_keyboard(topup_id) if topup["status"] == "pending" and not is_crypto_pay else None,
         )
         return
 
@@ -5193,11 +5222,13 @@ async def post_init(application: Application) -> None:
             logger.warning("Не удалось установить команды для админа %s: %s", admin_id, exc)
     application.bot_data["daily_backup_task"] = asyncio.create_task(run_daily_backups(application.bot))
     application.bot_data["subscription_reminders_task"] = asyncio.create_task(run_subscription_reminders(application.bot))
+    if CRYPTO_PAY_API_TOKEN:
+        application.bot_data["crypto_pay_task"] = asyncio.create_task(run_crypto_pay_checks(application.bot))
 
 
 async def stop_background_tasks(application: Application) -> None:
     tasks = []
-    for key in ("daily_backup_task", "subscription_reminders_task"):
+    for key in ("daily_backup_task", "subscription_reminders_task", "crypto_pay_task"):
         task = application.bot_data.pop(key, None)
         if task:
             task.cancel()

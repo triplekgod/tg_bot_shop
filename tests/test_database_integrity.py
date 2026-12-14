@@ -1,4 +1,5 @@
 import asyncio
+import json
 import sqlite3
 import unittest
 from datetime import datetime, timezone
@@ -9,7 +10,9 @@ from unittest.mock import AsyncMock, patch
 
 from telegram import Chat, Message, PreCheckoutQuery, SuccessfulPayment, Update, User
 
-from bot import database, handlers, reminders, tickets, xui
+import httpx
+
+from bot import crypto_pay, database, handlers, reminders, tickets, xui
 
 
 class DatabaseIntegrityTests(unittest.IsolatedAsyncioTestCase):
@@ -25,6 +28,53 @@ class DatabaseIntegrityTests(unittest.IsolatedAsyncioTestCase):
     def enter_patch(self, patcher):
         self.addCleanup(patcher.stop)
         return patcher.start()
+
+    async def test_crypto_pay_credits_only_verified_invoice_once(self):
+        database.set_referrer(10, 20)
+        bot = SimpleNamespace(send_message=AsyncMock())
+        invoice = {
+            "invoice_id": 55, "currency_type": "fiat", "fiat": "RUB", "amount": "200.00",
+            "bot_invoice_url": "https://t.me/CryptoBot?start=test", "status": "active",
+        }
+
+        def api(request):
+            self.assertEqual(request.headers["Crypto-Pay-API-Token"], "test-token")
+            payload = json.loads(request.content)
+            if request.url.path.endswith("/createInvoice"):
+                self.assertEqual((payload["fiat"], payload["currency_type"], payload["amount"]), ("RUB", "fiat", "200"))
+                invoice["payload"] = payload["payload"]
+                return httpx.Response(200, json={"ok": True, "result": invoice})
+            self.assertEqual(payload["invoice_ids"], "55")
+            return httpx.Response(200, json={"ok": True, "result": {"items": [invoice]}})
+
+        def client():
+            return httpx.AsyncClient(
+                base_url="https://pay.crypt.bot/api/", transport=httpx.MockTransport(api),
+                headers={"Crypto-Pay-API-Token": "test-token"},
+            )
+
+        with (
+            patch.object(crypto_pay, "CRYPTO_PAY_API_TOKEN", "test-token"),
+            patch.object(crypto_pay, "crypto_pay_client", side_effect=client),
+            patch.object(database, "REFERRAL_PERCENT", 25),
+        ):
+            topup_id, url = await crypto_pay.create_crypto_pay_invoice(10, 200)
+            self.assertEqual(url, invoice["bot_invoice_url"])
+            self.assertIsNone(database.confirm_balance_topup(topup_id, 123))
+            self.assertIsNone(database.cancel_balance_topup(topup_id))
+            async with client() as api_client:
+                await crypto_pay.check_crypto_pay_invoices(bot, api_client)
+                invoice.update(status="paid", amount="199.00")
+                await crypto_pay.check_crypto_pay_invoices(bot, api_client)
+                bot.send_message.assert_not_awaited()
+                self.assertEqual(database.balance_of(10), 0)
+                invoice["amount"] = "200.00"
+                await crypto_pay.check_crypto_pay_invoices(bot, api_client)
+                await crypto_pay.check_crypto_pay_invoices(bot, api_client)
+
+        bot.send_message.assert_awaited_once()
+        self.assertEqual(database.balance_of(10), 200)
+        self.assertEqual(database.balance_of(20), 50)
 
     async def test_subscription_reminders_follow_expiry_and_persist_delivery_and_opt_out(self):
         expiry = 1_800_000_000_000

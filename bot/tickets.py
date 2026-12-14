@@ -1229,6 +1229,8 @@ def client_main_keyboard() -> ReplyKeyboardMarkup:
 
 def balance_keyboard() -> InlineKeyboardMarkup:
     buttons = [[InlineKeyboardButton("💳 Пополнить P2P", callback_data="balance:p2p")]]
+    if CRYPTO_PAY_API_TOKEN:
+        buttons.append([InlineKeyboardButton("🪙 Пополнить через Crypto Pay", callback_data="balance:crypto_pay")])
     if CRYPTO_TOPUP_ENABLED:
         buttons.append([InlineKeyboardButton("₿ Пополнить криптовалютой", callback_data="balance:crypto")])
     buttons.append([InlineKeyboardButton("⭐ Купить подписку за Stars", callback_data="starsbuy:start")])

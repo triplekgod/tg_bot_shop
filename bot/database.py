@@ -188,6 +188,7 @@ def init_db() -> None:
                 confirmed_at TEXT,
                 confirmed_by INTEGER,
                 stars_charge_id TEXT,
+                crypto_pay_invoice_id INTEGER,
                 FOREIGN KEY(user_id) REFERENCES users(user_id)
             );
 
@@ -262,6 +263,9 @@ def init_db() -> None:
         topup_columns = {row[1] for row in conn.execute("PRAGMA table_info(balance_topups)")}
         if "stars_charge_id" not in topup_columns:
             conn.execute("ALTER TABLE balance_topups ADD COLUMN stars_charge_id TEXT")
+        if "crypto_pay_invoice_id" not in topup_columns:
+            conn.execute("ALTER TABLE balance_topups ADD COLUMN crypto_pay_invoice_id INTEGER")
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_balance_topups_crypto_pay ON balance_topups(crypto_pay_invoice_id)")
         conn.execute(
             """CREATE INDEX IF NOT EXISTS idx_balance_topups_charge ON balance_topups(stars_charge_id)
                WHERE stars_charge_id IS NOT NULL AND stars_charge_id != ''""",
@@ -632,6 +636,7 @@ def get_balance_topup(topup_id: int) -> Optional[sqlite3.Row]:
 def confirm_balance_topup(
     topup_id: int, admin_id: int, charge_id: str = "", *,
     stars_payment: Optional[tuple[int, int]] = None,
+    crypto_pay_invoice_id: Optional[int] = None,
 ) -> Optional[sqlite3.Row]:
     """Пополнение и реферальная награда выполняются в одной транзакции и только раз."""
     with db() as conn:
@@ -639,6 +644,10 @@ def confirm_balance_topup(
         topup = conn.execute("SELECT * FROM balance_topups WHERE id = ?", (topup_id,)).fetchone()
         if not topup or str(topup["status"]) != "pending":
             return None
+        if topup["method"] == "crypto_pay" or crypto_pay_invoice_id is not None:
+            if (topup["method"] != "crypto_pay" or crypto_pay_invoice_id is None
+                    or topup["crypto_pay_invoice_id"] != crypto_pay_invoice_id):
+                return None
         if stars_payment is not None:
             user_id, amount = stars_payment
             if not charge_id or (topup["user_id"], topup["amount"], topup["method"]) != (user_id, amount, "stars"):
@@ -663,6 +672,8 @@ def cancel_balance_topup(topup_id: int) -> Optional[sqlite3.Row]:
         conn.execute("BEGIN IMMEDIATE")
         topup = conn.execute("SELECT * FROM balance_topups WHERE id = ?", (topup_id,)).fetchone()
         if not topup or str(topup["status"]) != "pending":
+            return None
+        if topup["method"] == "crypto_pay" and topup["crypto_pay_invoice_id"] is not None:
             return None
         conn.execute("UPDATE balance_topups SET status = 'cancelled' WHERE id = ?", (topup_id,))
     return topup
