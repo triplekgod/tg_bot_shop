@@ -1009,18 +1009,17 @@ def cancel_input_button(update_id: int) -> InlineKeyboardButton:
     return InlineKeyboardButton("❌ Отмена", callback_data=f"input:cancel:{update_id}")
 
 
-def renewal_payment_choice_keyboard(update_id: int) -> InlineKeyboardMarkup:
-    rows = [[InlineKeyboardButton("💰 С баланса", callback_data=f"renewpay:balance:{update_id}")]]
-    if STARS_PAYMENTS_ENABLED and STARS_PRICE_PER_MONTH > 0:
-        rows.append([InlineKeyboardButton("⭐️ Tg Stars", callback_data=f"renewpay:stars:{update_id}")])
+def stars_available_for_term(months: int) -> bool:
+    return STARS_PAYMENTS_ENABLED and STARS_MIN_AMOUNT <= renewal_stars_amount_for_months(months) <= STARS_MAX_AMOUNT
+
+
+def subscription_payment_choice_keyboard(months: int, update_id: int, *, renew: bool) -> InlineKeyboardMarkup:
+    action = "renewpay" if renew else "subpay"
+    current_quote = str(update_id) if renew else f"{months}:{update_id}"
+    rows = [[InlineKeyboardButton("💰 С баланса", callback_data=f"{action}:balance:{current_quote}")]]
+    if stars_available_for_term(months):
+        rows.append([InlineKeyboardButton("⭐️ Telegram Stars", callback_data=f"{action}:stars:{current_quote}")])
     rows.append([cancel_input_button(update_id)])
-    return InlineKeyboardMarkup(rows)
-
-
-def subscription_payment_choice_keyboard(months: int) -> InlineKeyboardMarkup:
-    rows = [[InlineKeyboardButton("💰 С баланса", callback_data=f"subpay:balance:{months}")]]
-    if STARS_PAYMENTS_ENABLED and STARS_PRICE_PER_MONTH > 0:
-        rows.append([InlineKeyboardButton("⭐️ Tg Stars", callback_data=f"subpay:stars:{months}")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -1220,7 +1219,7 @@ ADMIN_MENU_ACTIONS = {
 
 def client_main_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
-        [[CLIENT_BUTTON_SUBSCRIPTION], [CLIENT_BUTTON_BALANCE, CLIENT_BUTTON_REFERRALS], [CLIENT_BUTTON_CONNECTION_GUIDE, CLIENT_BUTTON_TICKET]],
+        [[CLIENT_BUTTON_SUBSCRIPTION, CLIENT_BUTTON_BALANCE], [CLIENT_BUTTON_CONNECTION_GUIDE], [CLIENT_BUTTON_TICKET, CLIENT_BUTTON_REFERRALS]],
         resize_keyboard=True,
         is_persistent=True,
         input_field_placeholder="Выберите действие",
@@ -1233,7 +1232,7 @@ def balance_keyboard() -> InlineKeyboardMarkup:
         buttons.append([InlineKeyboardButton("🪙 Пополнить через Crypto Pay", callback_data="balance:crypto_pay")])
     if CRYPTO_TOPUP_ENABLED:
         buttons.append([InlineKeyboardButton("₿ Пополнить криптовалютой", callback_data="balance:crypto")])
-    buttons.append([InlineKeyboardButton("⭐ Купить подписку за Stars", callback_data="starsbuy:start")])
+    buttons.append([InlineKeyboardButton("🧾 История пополнений", callback_data="mytopups:list:1")])
     return InlineKeyboardMarkup(buttons)
 
 
@@ -1276,7 +1275,7 @@ def admin_main_keyboard() -> ReplyKeyboardMarkup:
 
 def admin_section_keyboard(section: str, user_id: Optional[int] = None) -> ReplyKeyboardMarkup:
     sections = {
-        "requests": [[ADMIN_BUTTON_SUBSCRIPTION_EVENTS], [ADMIN_BUTTON_TOPUPS]],
+        "requests": [[ADMIN_BUTTON_TOPUPS], [ADMIN_BUTTON_SUBSCRIPTION_EVENTS], [ADMIN_BUTTON_SUBSCRIPTION_REQUESTS, ADMIN_BUTTON_RENEW_REQUESTS]],
         "tickets": [[ADMIN_BUTTON_TICKETS, ADMIN_BUTTON_HISTORY], [ADMIN_BUTTON_NEW_CLIENT_MESSAGES]],
         "xui": [[ADMIN_BUTTON_XUI_STATUS, ADMIN_BUTTON_INBOUNDS], [ADMIN_BUTTON_RENEW]],
         "clients": [[ADMIN_BUTTON_USERS, ADMIN_BUTTON_CLIENTS]],

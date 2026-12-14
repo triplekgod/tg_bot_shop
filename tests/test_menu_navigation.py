@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from telegram import CallbackQuery, Chat, Message, ReplyKeyboardMarkup, Update, User
 from telegram.error import BadRequest
 
-from bot import database, handlers, reminders, tickets
+from bot import database, handlers, payment_views, reminders, tickets
 
 
 class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
@@ -19,7 +19,7 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(connection.close)
         stack = ExitStack()
         self.addCleanup(stack.close)
-        for module in (database, handlers, reminders, tickets):
+        for module in (database, handlers, payment_views, reminders, tickets):
             stack.enter_context(patch.object(module, "db", return_value=connection))
         database.init_db()
         stack.enter_context(patch.object(handlers, "is_admin", side_effect=lambda user_id: user_id == 1))
@@ -291,13 +291,48 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
             submit = asyncio.create_task(self.press(2, str(handlers.BALANCE_MIN_TOPUP_RUB)))
             try:
                 await asyncio.wait_for(notification_started.wait(), 1)
-                self.assertIn("Заявка на пополнение #", self.context.bot.edit_message_text.await_args.kwargs["text"])
+                self.assertIn("Заявка на пополнение #", self.reply_text.await_args.args[0])
             finally:
                 finish_notification.set()
                 await submit
 
         with database.db() as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM balance_topups").fetchone()[0], 1)
+
+    async def test_purchase_uses_term_buttons_and_rejects_an_old_payment_choice(self):
+        with patch.object(handlers, "process_client_subscription_payment_choice", new_callable=AsyncMock) as pay:
+            await self.press(2, handlers.CLIENT_BUTTON_BALANCE)
+            await self.click(2, "subscription:buy")
+            term = self.last_reply_markup.inline_keyboard[0][0].callback_data
+            await self.click(2, term)
+            old_payment = self.last_reply_markup.inline_keyboard[0][0].callback_data
+            old_screen = self.context.chat_data["menu_screen_ids"][0]
+            await self.press(2, handlers.CLIENT_BUTTON_BALANCE)
+            await self.click(2, old_payment, old_screen)
+            pay.assert_not_awaited()
+
+            await self.click(2, "subscription:buy")
+            await self.click(2, self.last_reply_markup.inline_keyboard[0][0].callback_data)
+            payment = self.last_reply_markup.inline_keyboard[0][0].callback_data
+            await self.click(2, payment)
+            await self.click(2, payment)
+            pay.assert_awaited_once()
+            self.assertEqual(pay.await_args.args[2:], (1, "balance"))
+
+    async def test_topups_history_keeps_amounts_in_text_and_filters_by_user(self):
+        own = database.create_balance_topup(2, 275, "crypto_pay")
+        other = database.create_balance_topup(3, 900, "p2p")
+        await self.press(2, handlers.CLIENT_BUTTON_BALANCE)
+        await self.click(2, "mytopups:list:1")
+        history = self.reply_text.await_args.args[0]
+        self.assertIn(f"#{own} · 275 ₽", history)
+        self.assertNotIn("900 ₽", history)
+        await self.press(1, handlers.ADMIN_BUTTON_TOPUPS)
+        await self.click(1, "topups:pending:1")
+        self.assertIn(f"#{other} · 900 ₽", self.reply_text.await_args.args[0])
+        await self.click(1, f"topupshow:{own}:pending:1")
+        self.assertIn("ожидает оплаты в Crypto Pay", self.reply_text.await_args.args[0])
+        self.assertEqual(self.last_reply_markup.inline_keyboard[0][0].callback_data, "topups:pending:1")
 
     async def test_slow_action_does_not_block_navigation_in_another_chat(self):
         processor = handlers.ChatUpdateProcessor()
@@ -408,6 +443,21 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Напоминания о продлении: выключены", self.context.bot.edit_message_text.await_args.kwargs["text"])
         await self.click(1, "userreminders:2:1")
         self.assertTrue(database.get_user(2)["subscription_reminders_enabled"])
+
+    async def test_admin_search_can_open_a_user_outside_recent_list(self):
+        database.upsert_user(User(2, "Older client", is_bot=False))
+        for user_id in range(10, 31):
+            database.upsert_user(User(user_id, "Recent client", is_bot=False))
+        await self.press(1, handlers.ADMIN_BUTTON_USERS)
+        actions = {button.callback_data for row in self.last_reply_markup.inline_keyboard for button in row}
+        self.assertNotIn("userdetail:2", actions)
+        self.assertIn("userlookup:start", actions)
+        await self.click(1, "userlookup:start")
+        await self.press(1, "не число")
+        self.assertTrue(self.context.user_data.get("admin_lookup_user"))
+        await self.press(1, "2")
+        self.assertIn("Older client", self.context.bot.edit_message_text.await_args.kwargs["text"])
+        self.assertNotIn("admin_lookup_user", self.context.user_data)
 
     async def test_super_admin_can_edit_env_from_service_menu(self):
         with (
