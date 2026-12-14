@@ -104,7 +104,8 @@ class DatabaseIntegrityTests(unittest.IsolatedAsyncioTestCase):
 
         calls = bot.send_message.await_args_list
         self.assertEqual([call.kwargs["chat_id"] for call in calls], [10, 20, 10, 10, 10, 20, 10])
-        self.assertEqual(calls[-1].kwargs["reply_markup"].inline_keyboard[0][0].callback_data, "subscription:renew")
+        subscription_id = database.list_user_subscriptions(10)[0]["id"]
+        self.assertEqual(calls[-1].kwargs["reply_markup"].inline_keyboard[0][0].callback_data, f"subscription:renew:{subscription_id}")
 
     async def test_confirm_topup_once_across_concurrent_connections(self):
         database.set_referrer(10, 20)
@@ -166,6 +167,22 @@ class DatabaseIntegrityTests(unittest.IsolatedAsyncioTestCase):
                 with patch.object(PreCheckoutQuery, "answer", new_callable=AsyncMock) as answer:
                     await handlers.precheckout_callback(Update(ticket_id, pre_checkout_query=precheckout), SimpleNamespace())
                 answer.assert_awaited_once_with(ok=False, error_message="Эта заявка уже оплачена.")
+
+    async def test_stars_renewal_targets_subscription_saved_in_order(self):
+        database.set_xui_link(10, "primary-vpn")
+        database.add_user_subscription(10, "second-vpn")
+        ticket_id = tickets.create_ticket(10)
+        tickets.create_renewal_request(ticket_id, 10, "second-vpn", 1, 30, payment_method="stars")
+        with (
+            patch.object(handlers, "XuiClient") as panel,
+            patch.object(handlers, "notify_user_about_successful_renewal", new_callable=AsyncMock),
+            patch.object(handlers, "notify_admins_about_auto_stars_renewal", new_callable=AsyncMock),
+        ):
+            api = panel.return_value.__aenter__.return_value
+            api.renew_client = AsyncMock(return_value={})
+            self.assertTrue(await handlers.try_auto_renew_after_stars_payment(None, None, ticket_id, 10))
+            api.renew_client.assert_awaited_once_with("second-vpn", 30)
+        self.assertEqual(database.get_xui_link(10), "primary-vpn")
 
     async def test_stars_precheckout_does_not_wait_for_global_action_lock(self):
         processor = handlers.ChatUpdateProcessor()

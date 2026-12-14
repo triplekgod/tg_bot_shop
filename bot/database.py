@@ -89,6 +89,20 @@ def init_db() -> None:
                 updated_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS user_subscriptions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                xui_email TEXT NOT NULL COLLATE NOCASE,
+                purchased INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(user_id, xui_email),
+                FOREIGN KEY(user_id) REFERENCES users(user_id)
+            );
+
+            INSERT OR IGNORE INTO user_subscriptions(user_id, xui_email)
+            SELECT l.telegram_user_id, l.xui_email FROM xui_links l
+            WHERE NOT EXISTS (SELECT 1 FROM user_subscriptions s
+                              WHERE s.user_id = l.telegram_user_id AND s.xui_email = l.xui_email);
+
             CREATE TABLE IF NOT EXISTS subscription_reminders_sent (
                 user_id INTEGER NOT NULL,
                 email TEXT NOT NULL,
@@ -481,6 +495,31 @@ def set_xui_link(telegram_user_id: int, xui_email: str) -> None:
             """,
             (telegram_user_id, xui_email, now_iso(), now_iso()),
         )
+        conn.execute("INSERT OR IGNORE INTO user_subscriptions(user_id, xui_email) VALUES (?, ?)", (telegram_user_id, xui_email))
+
+
+def add_user_subscription(user_id: int, email: str) -> None:
+    with db() as conn:
+        conn.execute(
+            """INSERT INTO user_subscriptions(user_id, xui_email, purchased) VALUES (?, ?, 1)
+               ON CONFLICT(user_id, xui_email) DO UPDATE SET purchased = 1""",
+            (user_id, email),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO xui_links(telegram_user_id, xui_email, created_at, updated_at) VALUES (?, ?, ?, ?)",
+            (user_id, email, now_iso(), now_iso()),
+        )
+
+
+def list_user_subscriptions(user_id: int) -> list[sqlite3.Row]:
+    with db() as conn:
+        return conn.execute(
+            """SELECT s.id, s.xui_email FROM user_subscriptions s
+               LEFT JOIN xui_links l ON l.telegram_user_id = s.user_id AND s.xui_email = l.xui_email
+               WHERE s.user_id = ? AND (s.purchased = 1 OR l.telegram_user_id IS NOT NULL)
+               ORDER BY s.id""",
+            (user_id,),
+        ).fetchall()
 
 
 def get_xui_link(telegram_user_id: int) -> Optional[str]:
@@ -495,7 +534,8 @@ def get_xui_link(telegram_user_id: int) -> Optional[str]:
 def delete_xui_link(telegram_user_id: int) -> bool:
     with db() as conn:
         cur = conn.execute("DELETE FROM xui_links WHERE telegram_user_id = ?", (telegram_user_id,))
-        return cur.rowcount > 0
+        subscriptions = conn.execute("DELETE FROM user_subscriptions WHERE user_id = ?", (telegram_user_id,))
+        return cur.rowcount > 0 or subscriptions.rowcount > 0
 
 
 def set_referrer(referral_user_id: int, referrer_user_id: int) -> bool:
@@ -524,6 +564,7 @@ def delete_user_completely(user_id: int) -> bool:
         conn.execute("DELETE FROM balance_topups WHERE user_id = ?", (user_id,))
         conn.execute("DELETE FROM user_prices WHERE user_id = ?", (user_id,))
         conn.execute("DELETE FROM trial_subscriptions WHERE user_id = ?", (user_id,))
+        conn.execute("DELETE FROM user_subscriptions WHERE user_id = ?", (user_id,))
         conn.execute("DELETE FROM subscription_reminders_sent WHERE user_id = ?", (user_id,))
         conn.execute("DELETE FROM xui_links WHERE telegram_user_id = ?", (user_id,))
         conn.execute("DELETE FROM users WHERE user_id = ?", (user_id,))

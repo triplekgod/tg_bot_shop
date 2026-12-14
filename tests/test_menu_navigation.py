@@ -88,6 +88,7 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
         self.fail("Cancel button is missing")
 
     def mock_subscription(self, stack):
+        database.set_xui_link(2, "vpn-client")
         stack.enter_context(patch.object(handlers, "resolve_xui_email_for_user", return_value=("vpn-client", "linked")))
         panel = stack.enter_context(patch.object(handlers, "XuiClient"))
         panel.return_value.__aenter__.return_value.get_client_summary = AsyncMock(return_value={"expiry_ms": 0})
@@ -209,7 +210,7 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertNotIn("client_waiting_renew_months", self.context.user_data)
         self.assertIn("Ваша подписка", self.context.bot.edit_message_text.await_args.kwargs["text"])
-        self.assertEqual(self.last_reply_markup.inline_keyboard[0][0].callback_data, "subscription:renew")
+        self.assertTrue(self.last_reply_markup.inline_keyboard[0][0].callback_data.startswith("subscription:renew:"))
 
     async def test_switching_menu_replaces_renewal_prompt_and_keeps_keyboard(self):
         await handlers.start(Update(1, message=self.message(2, text="/start")), self.context)
@@ -583,23 +584,59 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
                 XUI_JSON_SUBSCRIPTION_LINK_TEMPLATE="{base}/json/{subId}?a=1&b=2",
             ))
             await self.press(2, handlers.CLIENT_BUTTON_SUBSCRIPTION)
-        self.assertIn("Обычная подписка\nhttps://sub.example.test:2096/sub/test-id", self.reply_text.await_args.args[0])
+            await self.click(2, self.last_reply_markup.inline_keyboard[0][0].callback_data)
+        card = self.context.bot.edit_message_text.await_args.kwargs
+        self.assertIn("Обычная подписка\nhttps://sub.example.test:2096/sub/test-id", card["text"])
         self.assertIn(
             "JSON-подписка (Xray)\nhttps://sub.example.test:2096/json/test-id?a=1&amp;b=2",
-            self.reply_text.await_args.args[0],
+            card["text"],
         )
-        self.assertTrue(self.reply_text.await_args.kwargs["link_preview_options"].is_disabled)
+        self.assertTrue(card["link_preview_options"].is_disabled)
 
-    async def test_subscription_lookup_and_summary_share_one_xui_session(self):
+    async def test_existing_panel_subscription_is_discovered_before_opening_card(self):
         with patch.object(handlers, "XuiClient") as client:
             api = client.return_value.__aenter__.return_value
             api.find_client_email_by_tg_id = AsyncMock(return_value="vpn-client")
             api.get_client_summary = AsyncMock(return_value={"subId": "test-id", "expiry_ms": 0})
             await self.press(2, handlers.CLIENT_BUTTON_SUBSCRIPTION)
-        client.assert_called_once_with()
+            api.get_client_summary.assert_not_awaited()
+            await self.click(2, self.last_reply_markup.inline_keyboard[0][0].callback_data)
+        self.assertEqual(client.call_count, 2)
         api.find_client_email_by_tg_id.assert_awaited_once_with(2)
         api.get_client_summary.assert_awaited_once_with("vpn-client")
         self.assertEqual(database.get_xui_link(2), "vpn-client")
+
+    async def test_buy_additional_subscription_and_renew_the_selected_one(self):
+        database.set_xui_link(2, "first-vpn")
+        database.add_balance_transaction(2, 100000, "test")
+        with (
+            patch.object(handlers, "XuiClient") as panel,
+            patch.object(handlers, "notify_admins_about_balance_subscription_operation", new_callable=AsyncMock),
+        ):
+            api = panel.return_value.__aenter__.return_value
+            api.add_client = AsyncMock(return_value={"email": "second-vpn", "subId": "second"})
+            api.get_client_summary = AsyncMock(return_value={"expiry_ms": 1_900_000_000_000, "subId": "second"})
+            api.renew_client = AsyncMock(return_value={})
+            await self.press(2, handlers.CLIENT_BUTTON_SUBSCRIPTION)
+            self.assertIn("subscription:buy", [button.callback_data for row in self.last_reply_markup.inline_keyboard for button in row])
+            await self.click(2, "subscription:buy")
+            await self.click(2, self.last_reply_markup.inline_keyboard[0][0].callback_data)
+            await self.click(2, self.last_reply_markup.inline_keyboard[0][0].callback_data)
+            self.assertEqual(database.get_xui_link(2), "first-vpn")
+            self.assertEqual([row["xui_email"] for row in database.list_user_subscriptions(2)], ["first-vpn", "second-vpn"])
+
+            await self.press(2, handlers.CLIENT_BUTTON_SUBSCRIPTION)
+            view = self.last_reply_markup.inline_keyboard[1][0].callback_data
+            await self.press(3, handlers.CLIENT_BUTTON_BALANCE)
+            await self.click(3, view)
+            api.get_client_summary.assert_not_awaited()
+            await self.press(2, handlers.CLIENT_BUTTON_SUBSCRIPTION)
+            await self.click(2, view)
+            api.get_client_summary.assert_awaited_once_with("second-vpn")
+            await self.click(2, self.last_reply_markup.inline_keyboard[0][0].callback_data)
+            await self.click(2, self.last_reply_markup.inline_keyboard[0][0].callback_data)
+            await self.click(2, self.last_reply_markup.inline_keyboard[0][0].callback_data)
+            api.renew_client.assert_awaited_once_with("second-vpn", handlers.XUI_DAYS_PER_MONTH)
 
     async def test_new_subscription_sends_both_links_in_same_message(self):
         with (

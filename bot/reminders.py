@@ -27,8 +27,10 @@ def set_subscription_reminders(user_id: int, enabled: bool) -> bool:
 async def send_due_subscription_reminders(bot: Bot, *, now_ms: int | None = None) -> None:
     with db() as conn:
         recipients = conn.execute(
-            """SELECT u.user_id, l.xui_email FROM users u
+            """SELECT u.user_id, s.id AS subscription_id, s.xui_email FROM users u
                LEFT JOIN xui_links l ON l.telegram_user_id = u.user_id
+               LEFT JOIN user_subscriptions s ON s.user_id = u.user_id
+                   AND (s.purchased = 1 OR s.xui_email = l.xui_email)
                WHERE u.is_banned = 0 AND u.subscription_reminders_enabled = 1""",
         ).fetchall()
     if not recipients:
@@ -52,9 +54,9 @@ async def send_due_subscription_reminders(bot: Bot, *, now_ms: int | None = None
         if client.get("enabled", True) and expiry_ms > 0:
             expires_by_email[email] = min(expiry_ms, expires_by_email.get(email, expiry_ms))
 
-    keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("Продлить подписку", callback_data="subscription:renew")]])
     for recipient in recipients:
         user_id = recipient["user_id"]
+        subscription_id = recipient["subscription_id"]
         local_email = (recipient["xui_email"] or "").strip().casefold()
         email = local_email or emails_by_user.get(user_id)
         expiry_ms = expires_by_email.get(email, 0)
@@ -70,18 +72,23 @@ async def send_due_subscription_reminders(bot: Bot, *, now_ms: int | None = None
                    WHERE u.user_id = ? AND u.is_banned = 0 AND u.subscription_reminders_enabled = 1
                    AND NOT EXISTS (SELECT 1 FROM subscription_reminders_sent
                                    WHERE user_id = u.user_id AND email = ? AND expiry_ms = ? AND days_before = ?)
-                   AND l.xui_email IS ?""",
-                (*key, recipient["xui_email"]),
+                   AND ((? IS NULL AND l.xui_email IS NULL) OR EXISTS (
+                        SELECT 1 FROM user_subscriptions s WHERE s.id = ? AND s.user_id = u.user_id
+                        AND (s.purchased = 1 OR s.xui_email = l.xui_email)))""",
+                (*key, subscription_id, subscription_id),
             ).fetchone()
         if not eligible:
             continue
 
         expires = datetime.fromtimestamp(expiry_ms / 1000, tz=MOSCOW_TIME)
+        callback = f"subscription:renew:{subscription_id}" if subscription_id else "subscription:renew"
+        keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("Продлить подписку", callback_data=callback)]])
+        label = f"Подписка {recipient['xui_email']}" if subscription_id else "Подписка"
         try:
             await bot.send_message(
                 chat_id=user_id,
                 text=(f"До окончания подписки — {REMINDER_DAYS[days]}.\n"
-                      f"Подписка действует до {expires:%d.%m.%Y %H:%M} МСК.\n\n"
+                      f"{label} действует до {expires:%d.%m.%Y %H:%M} МСК.\n\n"
                       "Продлите её, чтобы сохранить доступ."),
                 reply_markup=keyboard,
             )

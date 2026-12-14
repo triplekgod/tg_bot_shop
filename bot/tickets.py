@@ -579,7 +579,7 @@ def format_renewal_requests_page(rows: list[sqlite3.Row], page: int, pages: int,
         name = " ".join(filter(None, [row["first_name"], row["last_name"]])).strip() or "Без имени"
         status = str(row["status"])
         status_icon = "🟡" if status == "pending" else "✅" if status == "renewed" else "❌" if status == "rejected" else "⚪"
-        email = row["linked_email"] or row["xui_email"] or "email не указан"
+        email = row["xui_email"] or row["linked_email"] or "email не указан"
         method = str(row["payment_method"] or "manual")
         if method == "stars":
             payment_line = "Stars оплачены" if row['payment_confirmed_at'] else "ожидаем оплату Stars"
@@ -616,14 +616,10 @@ def update_renewal_request_input(ticket_id: int, email: Optional[str], days: int
             conn.execute("UPDATE renewal_requests SET days = ? WHERE ticket_id = ?", (days, ticket_id))
 
 def generate_subscription_email(user_id: int, username: Optional[str] = None) -> str:
-    # Email для новой подписки должен быть уникальным даже для одного и того же Telegram-пользователя.
-    # Поэтому после нижнего подчёркивания используем текущий timestamp в миллисекундах.
-    # Пример: client_1783161234567 или ivan_1783161234567.
     base = slugify_email_part(username or "") if username else ""
     if not base or base in {"client", "user"}:
         base = XUI_NEW_CLIENT_EMAIL_PREFIX
-    timestamp_ms = int(time.time() * 1000)
-    return f"{base}_{timestamp_ms}"
+    return f"{base}_{user_id}_{uuid.uuid4().hex[:12]}"
 
 
 def create_subscription_request(
@@ -1236,8 +1232,9 @@ def balance_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(buttons)
 
 
-def subscription_purchase_keyboard(trial_available: bool) -> InlineKeyboardMarkup:
-    buttons = [[InlineKeyboardButton("🛒 Купить подписку", callback_data="subscription:buy")]]
+def subscription_purchase_keyboard(trial_available: bool, *, additional: bool = False) -> InlineKeyboardMarkup:
+    label = "🛒 Купить ещё подписку" if additional else "🛒 Купить подписку"
+    buttons = [[InlineKeyboardButton(label, callback_data="subscription:buy")]]
     if trial_available:
         buttons.append([InlineKeyboardButton("🎁 Получить тест на 1 день", callback_data="subscription:trial")])
     return InlineKeyboardMarkup(buttons)

@@ -622,7 +622,15 @@ async def process_client_renewal_payment_choice(
         return
 
     method = str(payment_method).lower()
-    xui_email, _ = await resolve_xui_email_for_user(user.id)
+    subscription_id = context.user_data.pop("client_renew_subscription_id", None)
+    if subscription_id is None:
+        xui_email, _ = await resolve_xui_email_for_user(user.id)
+    else:
+        subscription = find_client_subscription(user.id, subscription_id)
+        if not subscription:
+            await screen.reply_text("Эта подписка больше не доступна. Откройте список подписок.")
+            return
+        xui_email = subscription["xui_email"]
     renew_days = months * XUI_DAYS_PER_MONTH
     if method == "balance":
         cost = months * user_monthly_price(user.id)
@@ -790,7 +798,7 @@ async def try_auto_renew_after_stars_payment(
         return False
 
     days = int(request["days"])
-    xui_email = (get_xui_link(user_id) or request["xui_email"] or "").strip()
+    xui_email = (request["xui_email"] or get_xui_link(user_id) or "").strip()
     try:
         async with XuiClient() as api:
             if not xui_email:
@@ -947,7 +955,7 @@ async def process_client_subscription_payment_choice(
         if not spend_balance(user.id, cost, f"Новая подписка на {months} мес."):
             await screen.reply_text("Баланс изменился, средств уже недостаточно. Созданную подписку проверьте у администратора.", reply_markup=client_main_keyboard())
             return
-        set_xui_link(user.id, str(result.get("email") or email))
+        add_user_subscription(user.id, str(result.get("email") or email))
         await notify_admins_about_balance_subscription_operation(
             context, user, "subscription", months, days, cost, str(result.get("email") or email),
         )
@@ -1080,7 +1088,7 @@ async def issue_trial_subscription(update: Update, context: ContextTypes.DEFAULT
         return
 
     linked_email, _ = await resolve_xui_email_for_user(user.id)
-    if linked_email:
+    if linked_email or list_user_subscriptions(user.id):
         await screen.reply_text("У вас уже есть привязанная подписка. Тестовая подписка доступна только до первой подписки.", reply_markup=client_main_keyboard())
         return
 
@@ -1314,7 +1322,7 @@ async def finalize_subscription_ticket(update: Update, context: ContextTypes.DEF
         )
         return
 
-    set_xui_link(int(request["telegram_user_id"]), str(result.get("email") or email))
+    add_user_subscription(int(request["telegram_user_id"]), str(result.get("email") or email))
     mark_subscription_request_created(ticket_id, admin.id)
     close_ticket(ticket_id)
     log_message(
@@ -1393,7 +1401,7 @@ async def try_auto_create_subscription_after_stars_payment(
         )
         return False
 
-    set_xui_link(user_id, str(result.get("email") or email))
+    add_user_subscription(user_id, str(result.get("email") or email))
     mark_subscription_request_created(ticket_id, 0)
     close_ticket(ticket_id)
     await notify_user_about_successful_subscription(context, ticket_id, user_id, result, days)
@@ -1401,32 +1409,58 @@ async def try_auto_create_subscription_after_stars_payment(
     return True
 
 
-async def show_client_subscription(screen: MenuScreen, user_id: int) -> None:
-    xui_email = None
+def find_client_subscription(user_id: int, subscription_id: int) -> Optional[sqlite3.Row]:
+    return next((row for row in list_user_subscriptions(user_id) if row["id"] == subscription_id), None)
+
+
+async def show_client_subscription(screen: MenuScreen, user_id: int, page: int = 1) -> None:
+    subscriptions = list_user_subscriptions(user_id)
+    if not subscriptions:
+        try:
+            async with XuiClient() as api:
+                _, source = await resolve_xui_email_for_user(user_id, api=api)
+        except XuiApiError:
+            source = "error:connection"
+        subscriptions = list_user_subscriptions(user_id)
+        if source.startswith("error:"):
+            await screen.reply_text("Не удалось загрузить список подписок. Попробуйте позже.", reply_markup=client_main_keyboard())
+            return
+
+    size = 8
+    pages = max(1, (len(subscriptions) + size - 1) // size)
+    page = min(max(page, 1), pages)
+    offset = (page - 1) * size
+    buttons = [[InlineKeyboardButton(
+        f"📄 {row['xui_email'][:48]}", callback_data=f"subscription:view:{row['id']}",
+    )] for row in subscriptions[offset:offset + size]]
+    navigation = []
+    if page > 1:
+        navigation.append(InlineKeyboardButton("⬅️", callback_data=f"subscription:list:{page - 1}"))
+    if page < pages:
+        navigation.append(InlineKeyboardButton("➡️", callback_data=f"subscription:list:{page + 1}"))
+    if navigation:
+        buttons.append(navigation)
+    trial_available = not subscriptions and trial_subscriptions_enabled() and not get_trial_subscription(user_id)
+    buttons.extend(subscription_purchase_keyboard(trial_available, additional=bool(subscriptions)).inline_keyboard)
+    detail = f"Выберите подписку · страница {page}/{pages}" if subscriptions else f"Подписок пока нет. Стоимость — {user_monthly_price(user_id)} ₽/мес."
+    await screen.reply_text(f"<b>📄 Мои подписки</b>\n\n{detail}", parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(buttons))
+
+
+async def show_client_subscription_card(screen: MenuScreen, user_id: int, subscription_id: int) -> None:
+    subscription = find_client_subscription(user_id, subscription_id)
+    back = [InlineKeyboardButton("⬅️ К подпискам", callback_data="subscription:list:1")]
+    if not subscription:
+        await screen.reply_text("Подписка не найдена.", reply_markup=InlineKeyboardMarkup([back]))
+        return
+    xui_email = subscription["xui_email"]
     try:
         async with XuiClient() as api:
-            xui_email, source = await resolve_xui_email_for_user(user_id, api=api)
-            summary = await api.get_client_summary(xui_email) if xui_email else None
-    except XuiApiError as exc:
-        if xui_email:
-            await screen.reply_text(f"Не удалось получить данные подписки: {exc}", reply_markup=client_main_keyboard())
-            return
-        source = "error:connection"
-    if not xui_email:
-        if source.startswith("error:"):
-            await screen.reply_text(
-                "Не удалось проверить подписку в панели 3x-ui. Повторите позже или обратитесь в поддержку: подробности ошибки есть в журнале сервера.",
-                reply_markup=client_main_keyboard(),
-            )
-            return
-        await screen.reply_text(
-            f"📄 Активная подписка не найдена.\n\nВы можете купить новую подписку.\nЦена: <b>{user_monthly_price(user_id)} ₽/мес.</b>",
-            parse_mode=ParseMode.HTML,
-            reply_markup=subscription_purchase_keyboard(trial_subscriptions_enabled() and not get_trial_subscription(user_id)),
-        )
+            summary = await api.get_client_summary(xui_email)
+    except XuiApiError:
+        await screen.reply_text("Не удалось загрузить данные подписки. Попробуйте позже.", reply_markup=InlineKeyboardMarkup([back]))
         return
     if not summary:
-        await screen.reply_text("Подписка в панели не найдена. Напишите в поддержку.", reply_markup=client_main_keyboard())
+        await screen.reply_text("Подписка в панели не найдена. Напишите в поддержку.", reply_markup=InlineKeyboardMarkup([back]))
         return
     links = format_subscription_links(
         build_subscription_link(summary), build_json_subscription_link(summary), escape_html=True,
@@ -1436,7 +1470,9 @@ async def show_client_subscription(screen: MenuScreen, user_id: int) -> None:
     await screen.reply_text(
         f"📄 Ваша подписка\nEmail: <code>{html.escape(xui_email)}</code>\nДействует до: <b>{html.escape(expiry)}</b>{link_line}",
         parse_mode=ParseMode.HTML,
-        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Продлить подписку", callback_data="subscription:renew")]]),
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
+            "🔄 Продлить подписку", callback_data=f"subscription:renew:{subscription_id}",
+        )], back]),
         link_preview_options=LinkPreviewOptions(is_disabled=True),
     )
 
@@ -1861,7 +1897,7 @@ async def handle_admin_renewal_input(update: Update, context: ContextTypes.DEFAU
         return True
 
     user_id = int(request["telegram_user_id"])
-    existing_email = (get_xui_link(user_id) or request["xui_email"] or "").strip()
+    existing_email = (request["xui_email"] or get_xui_link(user_id) or "").strip()
     email_override, days, error = parse_admin_renew_input(message.text, bool(existing_email) and bind_email_to_user)
     if error:
         await message.reply_text(error + "\n\nДля отмены используйте /cancel.", reply_markup=admin_main_keyboard())
@@ -1902,7 +1938,7 @@ async def ask_admin_for_renewal_input(
         return
 
     user_id = int(request["telegram_user_id"])
-    existing_email = (get_xui_link(user_id) or request["xui_email"] or "").strip()
+    existing_email = (request["xui_email"] or get_xui_link(user_id) or "").strip()
     context.user_data.pop("admin_waiting_renew_ticket_id", None)
     context.user_data.pop("admin_waiting_renew_no_link_ticket_id", None)
     if bind_email_to_user:
@@ -3398,7 +3434,7 @@ async def finalize_renewal_ticket(
 
     user_id = int(request["telegram_user_id"])
     days = int(days_override or request["days"])
-    xui_email = (email_override or get_xui_link(user_id) or request["xui_email"] or "").strip()
+    xui_email = (email_override or request["xui_email"] or get_xui_link(user_id) or "").strip()
     panel_link_info: Optional[dict[str, Any]] = None
 
     try:
@@ -3818,6 +3854,7 @@ def clear_pending_input(context: ContextTypes.DEFAULT_TYPE) -> None:
         "admin_waiting_subscription_ticket_id",
         "balance_topup_method",
         "client_renew_months",
+        "client_renew_subscription_id",
         "client_subscribe_months",
         "client_waiting_renew_months",
         "client_waiting_stars_months",
@@ -3967,11 +4004,18 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             clear_pending_input(context)
             await show_client_tickets(screen)
         elif context.user_data.get("client_waiting_renew_months"):
+            subscription_id = context.user_data.get("client_renew_subscription_id")
             clear_pending_input(context)
-            await show_client_subscription(screen, user.id)
+            if subscription_id is None:
+                await show_client_subscription(screen, user.id)
+            else:
+                await show_client_subscription_card(screen, user.id, subscription_id)
         elif context.user_data.get("client_renew_months"):
+            subscription_id = context.user_data.get("client_renew_subscription_id")
             clear_pending_input(context)
             await ask_client_renewal_months(screen, user.id)
+            if subscription_id is not None:
+                context.user_data["client_renew_subscription_id"] = subscription_id
         elif context.user_data.get("client_waiting_subscribe_months") or context.user_data.get("client_waiting_stars_months"):
             clear_pending_input(context)
             await show_client_subscription(screen, user.id)
@@ -4016,6 +4060,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if action != "renewpay":
         context.user_data.pop("client_waiting_renew_months", None)
         context.user_data.pop("client_renew_months", None)
+        context.user_data.pop("client_renew_subscription_id", None)
 
     if action == "balance":
         if value not in {"p2p", "crypto", "crypto_pay"} or is_banned(user.id):
@@ -4150,11 +4195,24 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         if is_banned(user.id):
             return
         clear_pending_input(context)
-        if value == "renew":
+        operation, _, target = value.partition(":")
+        if operation == "list" and target.isdecimal() and len(target) <= 10:
+            await show_client_subscription(screen, user.id, int(target))
+        elif operation == "view" and target.isdecimal() and len(target) <= 19:
+            await show_client_subscription_card(screen, user.id, int(target))
+        elif operation == "renew":
+            if not target:
+                subscriptions = list_user_subscriptions(user.id)
+                if len(subscriptions) == 1:
+                    target = str(subscriptions[0]["id"])
+            if not target.isdecimal() or len(target) > 19 or not find_client_subscription(user.id, int(target)):
+                await show_client_subscription(screen, user.id)
+                return
             await ask_client_renewal_months(screen, user.id)
-        elif value == "buy":
+            context.user_data["client_renew_subscription_id"] = int(target)
+        elif operation == "buy":
             await ask_client_subscription_months(screen, user.id, renew=False)
-        elif value == "trial":
+        elif operation == "trial":
             await issue_trial_subscription(update, context)
         return
 
@@ -4162,6 +4220,9 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         if is_banned(user.id) or not STARS_PAYMENTS_ENABLED or STARS_PRICE_PER_MONTH <= 0:
             return
         clear_pending_input(context)
+        if len(list_user_subscriptions(user.id)) > 1:
+            await show_client_subscription(screen, user.id)
+            return
         context.user_data["client_waiting_stars_months"] = True
         await screen.reply_text(f"На сколько месяцев купить/продлить подписку за Stars?\nВведите число от 1 до {XUI_MAX_RENEW_MONTHS}.", reply_markup=cancel_input_keyboard(update.update_id))
         return
