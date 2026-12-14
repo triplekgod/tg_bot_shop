@@ -1381,7 +1381,8 @@ def find_client_subscription(user_id: int, subscription_id: int) -> Optional[sql
 
 
 def client_subscription_name(subscription: sqlite3.Row) -> str:
-    return subscription["display_name"] or f"Подписка №{subscription['id']}"
+    label = f"Подписка №{subscription['position']}"
+    return f"{label} · {subscription['display_name']}" if subscription["display_name"] else label
 
 
 async def show_client_subscription(screen: MenuScreen, user_id: int, page: int = 1) -> None:
@@ -1438,7 +1439,7 @@ async def show_client_subscription_card(screen: MenuScreen, user_id: int, subscr
     )
     expiry = format_xui_datetime(safe_int(summary.get("expiry_ms")))
     link_line = f"\n\n{links}" if links else "\n\n⚠️ Ссылка пока недоступна — обратитесь в поддержку."
-    title = f"Подписка №{subscription_id}"
+    title = f"Подписка №{subscription['position']}"
     name = f"\nИмя: {html.escape(subscription['display_name'])}" if subscription["display_name"] else ""
     await screen.reply_text(
         f"📄 <b>{title}</b>{name}\nДействует до: <b>{html.escape(expiry)}</b>{link_line}",
@@ -1456,7 +1457,7 @@ async def ask_client_subscription_name(screen: MenuScreen, subscription: sqlite3
     if subscription["display_name"]:
         buttons.insert(0, [InlineKeyboardButton("Сбросить имя", callback_data=f"subscription:reset-name:{subscription_id}")])
     await screen.reply_text(
-        f"{error}Введите имя для подписки №{subscription_id}, до 32 символов. Например: «Телефон».",
+        f"{error}Введите имя для подписки №{subscription['position']}, до 32 символов. Например: «Телефон».",
         reply_markup=InlineKeyboardMarkup(buttons),
     )
     screen.context.user_data["client_naming_subscription_id"] = subscription_id

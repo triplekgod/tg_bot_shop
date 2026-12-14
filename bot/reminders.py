@@ -27,10 +27,8 @@ def set_subscription_reminders(user_id: int, enabled: bool) -> bool:
 async def send_due_subscription_reminders(bot: Bot, *, now_ms: int | None = None) -> None:
     with db() as conn:
         recipients = conn.execute(
-            """SELECT u.user_id, s.id AS subscription_id, s.xui_email, s.display_name FROM users u
-               LEFT JOIN xui_links l ON l.telegram_user_id = u.user_id
-               LEFT JOIN user_subscriptions s ON s.user_id = u.user_id
-                   AND (s.purchased = 1 OR s.xui_email = l.xui_email)
+            """SELECT u.user_id, s.id AS subscription_id, s.xui_email, s.display_name, s.position FROM users u
+               LEFT JOIN visible_user_subscriptions s ON s.user_id = u.user_id
                WHERE u.is_banned = 0 AND u.subscription_reminders_enabled = 1""",
         ).fetchall()
     if not recipients:
@@ -83,7 +81,7 @@ async def send_due_subscription_reminders(bot: Bot, *, now_ms: int | None = None
         expires = datetime.fromtimestamp(expiry_ms / 1000, tz=MOSCOW_TIME)
         callback = f"subscription:renew:{subscription_id}" if subscription_id else "subscription:renew"
         keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("Продлить подписку", callback_data=callback)]])
-        label = f"Подписка №{subscription_id}" if subscription_id else "Подписка"
+        label = f"Подписка №{recipient['position']}" if subscription_id else "Подписка"
         if recipient["display_name"]:
             label += f" «{recipient['display_name']}»"
         try:

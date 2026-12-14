@@ -252,6 +252,14 @@ def init_db() -> None:
         subscription_link_columns = {row[1] for row in conn.execute("PRAGMA table_info(user_subscriptions)")}
         if "display_name" not in subscription_link_columns:
             conn.execute("ALTER TABLE user_subscriptions ADD COLUMN display_name TEXT")
+        conn.execute(
+            """CREATE VIEW IF NOT EXISTS visible_user_subscriptions AS
+               SELECT s.id, s.user_id, s.xui_email, s.display_name,
+                      ROW_NUMBER() OVER (PARTITION BY s.user_id ORDER BY s.id) AS position
+               FROM user_subscriptions s
+               LEFT JOIN xui_links l ON l.telegram_user_id = s.user_id AND s.xui_email = l.xui_email
+               WHERE s.purchased = 1 OR l.telegram_user_id IS NOT NULL""",
+        )
         # Миграция для уже созданных баз: старые версии бота могли создать
         # таблицу renewal_requests без полей подтверждения оплаты и отправки реквизитов.
         columns = {row[1] for row in conn.execute("PRAGMA table_info(renewal_requests)").fetchall()}
@@ -539,10 +547,8 @@ def add_user_subscription(user_id: int, email: str) -> None:
 def list_user_subscriptions(user_id: int) -> list[sqlite3.Row]:
     with db() as conn:
         return conn.execute(
-            """SELECT s.id, s.xui_email, s.display_name FROM user_subscriptions s
-               LEFT JOIN xui_links l ON l.telegram_user_id = s.user_id AND s.xui_email = l.xui_email
-               WHERE s.user_id = ? AND (s.purchased = 1 OR l.telegram_user_id IS NOT NULL)
-               ORDER BY s.id""",
+            """SELECT id, xui_email, display_name, position FROM visible_user_subscriptions
+               WHERE user_id = ? ORDER BY position""",
             (user_id,),
         ).fetchall()
 

@@ -649,6 +649,7 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(database.get_xui_link(2), "vpn-client")
 
     async def test_buy_additional_subscription_and_renew_the_selected_one(self):
+        database.set_xui_link(3, "other-vpn")
         database.set_xui_link(2, "first-vpn")
         database.add_balance_transaction(2, 100000, "test")
         with (
@@ -668,6 +669,7 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([row["xui_email"] for row in database.list_user_subscriptions(2)], ["first-vpn", "second-vpn"])
 
             await self.press(2, handlers.CLIENT_BUTTON_SUBSCRIPTION)
+            self.assertEqual([row[0].text for row in self.last_reply_markup.inline_keyboard[:2]], ["📄 Подписка №1", "📄 Подписка №2"])
             view = self.last_reply_markup.inline_keyboard[1][0].callback_data
             await self.press(3, handlers.CLIENT_BUTTON_BALANCE)
             await self.click(3, view)
@@ -675,6 +677,7 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
             await self.press(2, handlers.CLIENT_BUTTON_SUBSCRIPTION)
             await self.click(2, view)
             api.get_client_summary.assert_awaited_once_with("second-vpn")
+            self.assertIn("Подписка №2", self.reply_text.await_args.args[0])
             await self.click(2, self.last_reply_markup.inline_keyboard[0][0].callback_data)
             await self.click(2, self.last_reply_markup.inline_keyboard[0][0].callback_data)
             await self.click(2, self.last_reply_markup.inline_keyboard[0][0].callback_data)
