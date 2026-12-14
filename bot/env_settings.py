@@ -36,6 +36,7 @@ ENV_OPTIONS = {
 }
 ID_LIST_ENV_KEYS = {"ADMIN_IDS", "XUI_NEW_CLIENT_INBOUND_IDS"}
 OPTIONAL_ENV_KEYS = {
+    "CRYPTO_PAY_API_TOKEN",
     "XUI_BASE_URL", "XUI_PUBLIC_SUBSCRIPTION_BASE_URL", "XUI_API_TOKEN", "XUI_USERNAME", "XUI_PASSWORD",
     "XUI_MAIN_INBOUND_ID", "XUI_NEW_CLIENT_INBOUND_IDS", "XUI_NEW_CLIENT_FLOW", "XUI_NEW_CLIENT_GROUP",
     "XUI_NEW_CLIENT_COMMENT", "XUI_SUBSCRIPTION_LINK_TEMPLATE", "XUI_JSON_SUBSCRIPTION_LINK_TEMPLATE", "ADMIN_IDS",
@@ -70,7 +71,10 @@ ENV_SETTING_GROUPS = {
     )),
     "balance": ("Баланс и рефералы", (
         "BALANCE_PRICE_PER_MONTH", "BALANCE_MIN_TOPUP_RUB", "BALANCE_MAX_TOPUP_RUB",
-        "CRYPTO_TOPUP_ENABLED", "REFERRAL_PERCENT",
+        "REFERRAL_PERCENT",
+    )),
+    "crypto": ("Криптоплатежи", (
+        "CRYPTO_PAY_API_TOKEN", "CRYPTO_TOPUP_ENABLED",
     )),
     "other": ("Дополнительные переменные", ()),
 }
@@ -84,7 +88,8 @@ ENV_DESCRIPTIONS = {
     "BALANCE_MIN_TOPUP_RUB": "Минимальная сумма одной заявки на пополнение баланса, в рублях.",
     "BALANCE_PRICE_PER_MONTH": "Цена месяца подписки в рублях при оплате с баланса. Индивидуальная цена клиента имеет приоритет.",
     "BOT_TOKEN": "Токен Telegram-бота, выданный @BotFather. Определяет, от имени какого бота работает служба.",
-    "CRYPTO_TOPUP_ENABLED": "Показывать клиентам кнопку пополнения баланса криптовалютой.",
+    "CRYPTO_PAY_API_TOKEN": "Токен приложения @CryptoBot для автоматического пополнения. Пустое значение отключает Crypto Pay.",
+    "CRYPTO_TOPUP_ENABLED": "Показывать ручное криптопополнение, которое подтверждает администратор. Значение true или false.",
     "DB_PATH": "Путь к файлу SQLite с данными бота. При изменении пути существующая база не переносится.",
     "REFERRAL_PERCENT": "Процент подтверждённого пополнения реферала, который начисляется пригласившему. От 0 до 100.",
     "STARS_INVOICE_DESCRIPTION": "Описание, которое клиент увидит в счёте Telegram Stars на продление.",
@@ -221,6 +226,8 @@ def validate_env_value(key: str, value: str) -> None:
         raise ValueError("Укажите действительные Telegram ID администраторов.")
     if key == "BOT_TOKEN" and not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", value):
         raise ValueError("Введите токен в формате, который выдаёт BotFather.")
+    if key == "CRYPTO_PAY_API_TOKEN" and not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", value):
+        raise ValueError("Введите токен приложения, выданный в @CryptoBot → Crypto Pay.")
     if key in {"XUI_BASE_URL", "XUI_PUBLIC_SUBSCRIPTION_BASE_URL"}:
         try:
             url = urlsplit(value)

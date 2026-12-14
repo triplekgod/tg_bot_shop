@@ -144,8 +144,20 @@ class EnvSettingsTests(unittest.TestCase):
                 for key, value in (
                     ("REFERRAL_PERCENT", "101"), ("XUI_TIMEOUT", "NaN"),
                     ("XUI_PASSWORD", "one\nBOT_TOKEN=two"), ("XUI_PASSWORD", "${BOT_TOKEN}"),
-                    ("UNSUPPORTED", "1"),
+                    ("UNSUPPORTED", "1"), ("CRYPTO_PAY_API_TOKEN", "invalid token"),
                 ):
                     with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                         env_settings.save_env_value(key, value)
                 self.assertEqual(path.read_text(encoding="utf-8"), original)
+
+    def test_crypto_pay_token_can_be_added_and_cleared_in_existing_env(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / ".env"
+            path.write_text("CRYPTO_TOPUP_ENABLED=false\n", encoding="utf-8")
+            with patch.object(env_settings, "ENV_FILE", path):
+                self.assertIsNone(env_settings.env_settings_values()["CRYPTO_PAY_API_TOKEN"])
+                env_settings.save_env_value("CRYPTO_PAY_API_TOKEN", "123:test-token")
+                self.assertEqual(env_settings.env_settings_values()["CRYPTO_PAY_API_TOKEN"], "123:test-token")
+                env_settings.save_env_value("CRYPTO_PAY_API_TOKEN", "")
+                self.assertEqual(env_settings.env_settings_values()["CRYPTO_PAY_API_TOKEN"], "")
+                self.assertEqual(env_settings.env_settings_values()["CRYPTO_TOPUP_ENABLED"], "false")
