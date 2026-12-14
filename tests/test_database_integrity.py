@@ -42,6 +42,7 @@ class DatabaseIntegrityTests(unittest.IsolatedAsyncioTestCase):
             payload = json.loads(request.content)
             if request.url.path.endswith("/createInvoice"):
                 self.assertEqual((payload["fiat"], payload["currency_type"], payload["amount"]), ("RUB", "fiat", "200"))
+                self.assertEqual(payload["accepted_assets"], "USDT,TON")
                 invoice["payload"] = payload["payload"]
                 return httpx.Response(200, json={"ok": True, "result": invoice})
             self.assertEqual(payload["invoice_ids"], "55")

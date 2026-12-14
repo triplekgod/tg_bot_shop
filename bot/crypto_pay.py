@@ -53,6 +53,7 @@ async def create_crypto_pay_invoice(user_id: int, amount: int) -> tuple[int, str
         async with crypto_pay_client() as client:
             invoice = await crypto_pay_request(
                 client, "createInvoice", currency_type="fiat", fiat="RUB", amount=str(amount),
+                accepted_assets="USDT,TON",  # Crypto Pay uses TON as the API code for Gram.
                 description=f"Пополнение баланса #{topup_id}", payload=f"balance:{topup_id}",
                 expires_in=1800, allow_comments=False,
             )

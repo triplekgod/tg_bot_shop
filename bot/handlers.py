@@ -1612,7 +1612,7 @@ async def handle_client_menu_button(update: Update, context: ContextTypes.DEFAUL
                 return True
             await screen.reply_text(
                 f"Пополнение #{topup_id} на <b>{amount} ₽</b>.\n\n"
-                "Оплатите счёт в Crypto Pay в течение 30 минут. Баланс пополнится автоматически.",
+                "Оплатите счёт в USDT или GRAM через Crypto Pay в течение 30 минут. Баланс пополнится автоматически.",
                 parse_mode=ParseMode.HTML,
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Оплатить через Crypto Pay", url=payment_url)]]),
             )
