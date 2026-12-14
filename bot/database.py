@@ -94,6 +94,7 @@ def init_db() -> None:
                 user_id INTEGER NOT NULL,
                 xui_email TEXT NOT NULL COLLATE NOCASE,
                 purchased INTEGER NOT NULL DEFAULT 0,
+                display_name TEXT,
                 UNIQUE(user_id, xui_email),
                 FOREIGN KEY(user_id) REFERENCES users(user_id)
             );
@@ -243,6 +244,9 @@ def init_db() -> None:
         user_columns = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
         if "subscription_reminders_enabled" not in user_columns:
             conn.execute("ALTER TABLE users ADD COLUMN subscription_reminders_enabled INTEGER NOT NULL DEFAULT 1")
+        subscription_link_columns = {row[1] for row in conn.execute("PRAGMA table_info(user_subscriptions)")}
+        if "display_name" not in subscription_link_columns:
+            conn.execute("ALTER TABLE user_subscriptions ADD COLUMN display_name TEXT")
         # Миграция для уже созданных баз: старые версии бота могли создать
         # таблицу renewal_requests без полей подтверждения оплаты и отправки реквизитов.
         columns = {row[1] for row in conn.execute("PRAGMA table_info(renewal_requests)").fetchall()}
@@ -442,27 +446,33 @@ def is_super_admin(user_id: Optional[int]) -> bool:
     return bool(user_id and SUPER_ADMIN_ID and user_id == SUPER_ADMIN_ID)
 
 
-def upsert_user(user) -> None:
+def upsert_user(user) -> bool:
+    timestamp = now_iso()
     with db() as conn:
-        conn.execute(
+        inserted = conn.execute(
             """
             INSERT INTO users(user_id, username, first_name, last_name, created_at, updated_at)
             VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(user_id) DO UPDATE SET
-                username = excluded.username,
-                first_name = excluded.first_name,
-                last_name = excluded.last_name,
-                updated_at = excluded.updated_at
+            ON CONFLICT(user_id) DO NOTHING
             """,
             (
                 user.id,
                 user.username,
                 user.first_name,
                 user.last_name,
-                now_iso(),
-                now_iso(),
+                timestamp,
+                timestamp,
             ),
         )
+        if inserted.rowcount:
+            return True
+        conn.execute(
+            """UPDATE users SET username = ?, first_name = ?, last_name = ?, updated_at = ?
+               WHERE user_id = ? AND (updated_at IS NOT ? OR username IS NOT ? OR first_name IS NOT ? OR last_name IS NOT ?)""",
+            (user.username, user.first_name, user.last_name, timestamp, user.id,
+             timestamp, user.username, user.first_name, user.last_name),
+        )
+    return False
 
 
 def get_user(user_id: int) -> Optional[sqlite3.Row]:
@@ -514,12 +524,22 @@ def add_user_subscription(user_id: int, email: str) -> None:
 def list_user_subscriptions(user_id: int) -> list[sqlite3.Row]:
     with db() as conn:
         return conn.execute(
-            """SELECT s.id, s.xui_email FROM user_subscriptions s
+            """SELECT s.id, s.xui_email, s.display_name FROM user_subscriptions s
                LEFT JOIN xui_links l ON l.telegram_user_id = s.user_id AND s.xui_email = l.xui_email
                WHERE s.user_id = ? AND (s.purchased = 1 OR l.telegram_user_id IS NOT NULL)
                ORDER BY s.id""",
             (user_id,),
         ).fetchall()
+
+
+def set_subscription_display_name(user_id: int, subscription_id: int, name: Optional[str]) -> bool:
+    with db() as conn:
+        return conn.execute(
+            """UPDATE user_subscriptions SET display_name = ? WHERE id = ? AND user_id = ?
+               AND (purchased = 1 OR EXISTS (SELECT 1 FROM xui_links l WHERE l.telegram_user_id = user_subscriptions.user_id
+                                              AND user_subscriptions.xui_email = l.xui_email))""",
+            (name, subscription_id, user_id),
+        ).rowcount == 1
 
 
 def get_xui_link(telegram_user_id: int) -> Optional[str]:
@@ -698,12 +718,12 @@ def confirm_balance_topup(
             ).fetchone():
                 return None
         conn.execute("UPDATE balance_topups SET status='confirmed', confirmed_at=?, confirmed_by=?, stars_charge_id=? WHERE id=?", (now_iso(), admin_id, charge_id, topup_id))
-        conn.execute("INSERT INTO balance_transactions(user_id, amount, kind, note, created_at) VALUES (?, ?, 'topup', ?, ?)", (topup["user_id"], topup["amount"], f"Пополнение #{topup_id}", now_iso()))
+        conn.execute("INSERT INTO balance_transactions(user_id, amount, kind, note, created_at) VALUES (?, ?, 'topup', ?, ?)", (topup["user_id"], topup["amount"], f"Пополнение П-{topup_id}", now_iso()))
         ref = conn.execute("SELECT referrer_user_id FROM referrals WHERE referral_user_id = ?", (topup["user_id"],)).fetchone()
         if ref:
             reward = int(int(topup["amount"]) * REFERRAL_PERCENT / 100)
             if reward:
-                conn.execute("INSERT INTO balance_transactions(user_id, amount, kind, note, created_at) VALUES (?, ?, 'referral_reward', ?, ?)", (ref["referrer_user_id"], reward, f"{REFERRAL_PERCENT}% с пополнения реферала #{topup_id}", now_iso()))
+                conn.execute("INSERT INTO balance_transactions(user_id, amount, kind, note, created_at) VALUES (?, ?, 'referral_reward', ?, ?)", (ref["referrer_user_id"], reward, f"{REFERRAL_PERCENT}% с пополнения реферала П-{topup_id}", now_iso()))
     return topup
 
 

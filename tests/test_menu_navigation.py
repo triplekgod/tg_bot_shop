@@ -209,7 +209,7 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
             await self.click(2, self.cancel_button_data())
 
         self.assertNotIn("client_waiting_renew_months", self.context.user_data)
-        self.assertIn("Ваша подписка", self.context.bot.edit_message_text.await_args.kwargs["text"])
+        self.assertIn("Подписка №", self.context.bot.edit_message_text.await_args.kwargs["text"])
         self.assertTrue(self.last_reply_markup.inline_keyboard[0][0].callback_data.startswith("subscription:renew:"))
 
     async def test_switching_menu_replaces_renewal_prompt_and_keeps_keyboard(self):
@@ -292,7 +292,7 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
             submit = asyncio.create_task(self.press(2, str(handlers.BALANCE_MIN_TOPUP_RUB)))
             try:
                 await asyncio.wait_for(notification_started.wait(), 1)
-                self.assertIn("Заявка на пополнение #", self.reply_text.await_args.args[0])
+                self.assertIn("Заявка на пополнение П-", self.reply_text.await_args.args[0])
             finally:
                 finish_notification.set()
                 await submit
@@ -320,17 +320,60 @@ class MenuNavigationTests(unittest.IsolatedAsyncioTestCase):
             pay.assert_awaited_once()
             self.assertEqual(pay.await_args.args[2:], (1, "balance"))
 
+    async def test_new_user_notifies_only_super_admin_once(self):
+        with patch.object(handlers, "SUPER_ADMIN_ID", 1):
+            await handlers.start(Update(1, message=self.message(2, text="/start")), self.context)
+            await handlers.start(Update(2, message=self.message(2, text="/start")), self.context)
+            await asyncio.sleep(0)
+        self.context.bot.send_message.assert_awaited_once()
+        self.assertEqual(self.context.bot.send_message.await_args.kwargs["chat_id"], 1)
+        self.assertIn("userdetail:2", str(self.context.bot.send_message.await_args.kwargs["reply_markup"]))
+
+    async def test_subscription_name_is_private_editable_and_resettable(self):
+        with ExitStack() as stack:
+            self.mock_subscription(stack)
+            sub_id = database.list_user_subscriptions(2)[0]["id"]
+            await self.press(2, handlers.CLIENT_BUTTON_SUBSCRIPTION)
+            await self.click(2, f"subscription:view:{sub_id}")
+            self.assertNotIn("vpn-client", self.context.bot.edit_message_text.await_args.kwargs["text"])
+            await self.click(2, f"subscription:name:{sub_id}")
+            await self.press(2, "Телефон <дом>")
+            self.assertIn("Телефон &lt;дом&gt;", self.context.bot.edit_message_text.await_args.kwargs["text"])
+            await self.press(2, handlers.CLIENT_BUTTON_SUBSCRIPTION)
+            self.assertIn("Телефон <дом>", self.last_reply_markup.inline_keyboard[0][0].text)
+            await self.click(2, f"subscription:view:{sub_id}")
+            await self.click(2, f"subscription:name:{sub_id}")
+            await self.click(2, f"subscription:reset-name:{sub_id}")
+            self.assertIsNone(database.list_user_subscriptions(2)[0]["display_name"])
+            self.assertFalse(database.set_subscription_display_name(3, sub_id, "Другой клиент"))
+
+    async def test_balance_has_stars_shortcut_and_leaving_history_deletes_screen(self):
+        with patch.multiple(tickets, STARS_PAYMENTS_ENABLED=True, STARS_PRICE_PER_MONTH=150):
+            await self.press(2, handlers.CLIENT_BUTTON_BALANCE)
+            buttons = {button.callback_data for row in self.last_reply_markup.inline_keyboard for button in row}
+            self.assertIn("starsbuy:start", buttons)
+            await self.click(2, "mytopups:list:1")
+            history = self.context.chat_data["menu_screen_ids"][0]
+            await self.press(2, handlers.CLIENT_BUTTON_TICKET)
+            self.context.bot.delete_message.assert_any_await(2, history)
+
+    def test_reference_prefixes_separate_topups_from_support(self):
+        self.assertEqual(tickets.parse_ticket_reference("О-123"), 123)
+        self.assertEqual(tickets.parse_ticket_reference("123"), 123)
+        with self.assertRaises(ValueError):
+            tickets.parse_ticket_reference("П-123")
+
     async def test_topups_history_keeps_amounts_in_text_and_filters_by_user(self):
         own = database.create_balance_topup(2, 275, "crypto_pay")
         other = database.create_balance_topup(3, 900, "p2p")
         await self.press(2, handlers.CLIENT_BUTTON_BALANCE)
         await self.click(2, "mytopups:list:1")
         history = self.reply_text.await_args.args[0]
-        self.assertIn(f"#{own} · 275 ₽", history)
+        self.assertIn(f"П-{own} · 275 ₽", history)
         self.assertNotIn("900 ₽", history)
         await self.press(1, handlers.ADMIN_BUTTON_TOPUPS)
         await self.click(1, "topups:pending:1")
-        self.assertIn(f"#{other} · 900 ₽", self.reply_text.await_args.args[0])
+        self.assertIn(f"П-{other} · 900 ₽", self.reply_text.await_args.args[0])
         await self.click(1, f"topupshow:{own}:pending:1")
         self.assertIn("ожидает оплаты в Crypto Pay", self.reply_text.await_args.args[0])
         self.assertEqual(self.last_reply_markup.inline_keyboard[0][0].callback_data, "topups:pending:1")

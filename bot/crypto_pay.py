@@ -45,6 +45,38 @@ def invoice_matches(topup_id: int, amount: int, invoice: dict) -> bool:
         return False
 
 
+def invoice_payment_url(invoice: dict) -> str:
+    url = invoice.get("bot_invoice_url")
+    if not isinstance(url, str):
+        raise CryptoPayError("Crypto Pay не вернул адрес оплаты")
+    try:
+        parsed_url = urlsplit(url)
+    except ValueError as exc:
+        raise CryptoPayError("Crypto Pay вернул неожиданный адрес оплаты") from exc
+    if parsed_url.scheme != "https" or parsed_url.netloc != "t.me":
+        raise CryptoPayError("Crypto Pay вернул неожиданный адрес оплаты")
+    return url
+
+
+async def get_crypto_pay_invoices(client: httpx.AsyncClient, invoice_ids) -> list:
+    result = await crypto_pay_request(client, "getInvoices", invoice_ids=",".join(map(str, invoice_ids)))
+    invoices = result.get("items") if isinstance(result, dict) else result
+    if not isinstance(invoices, list):
+        raise CryptoPayError("Crypto Pay вернул неожиданный список счетов")
+    return invoices
+
+
+async def reopen_crypto_pay_invoice(topup) -> str | None:
+    invoice_id = topup["crypto_pay_invoice_id"]
+    async with crypto_pay_client() as client:
+        invoices = await get_crypto_pay_invoices(client, [invoice_id])
+    for invoice in invoices:
+        if (isinstance(invoice, dict) and invoice.get("invoice_id") == invoice_id and invoice.get("status") == "active"
+                and invoice_matches(topup["id"], topup["amount"], invoice)):
+            return invoice_payment_url(invoice)
+    return None
+
+
 async def create_crypto_pay_invoice(user_id: int, amount: int) -> tuple[int, str]:
     if not CRYPTO_PAY_API_TOKEN:
         raise CryptoPayError("Crypto Pay не настроен")
@@ -54,18 +86,15 @@ async def create_crypto_pay_invoice(user_id: int, amount: int) -> tuple[int, str
             invoice = await crypto_pay_request(
                 client, "createInvoice", currency_type="fiat", fiat="RUB", amount=str(amount),
                 accepted_assets="USDT,TON",  # Crypto Pay uses TON as the API code for Gram.
-                description=f"Пополнение баланса #{topup_id}", payload=f"balance:{topup_id}",
+                description=f"Пополнение баланса П-{topup_id}", payload=f"balance:{topup_id}",
                 expires_in=1800, allow_comments=False,
             )
         if not isinstance(invoice, dict) or not invoice_matches(topup_id, amount, invoice):
             raise CryptoPayError("Crypto Pay вернул счёт с неверными реквизитами")
         invoice_id = invoice.get("invoice_id")
-        url = invoice.get("bot_invoice_url")
-        if type(invoice_id) is not int or invoice_id <= 0 or not isinstance(url, str):
+        if type(invoice_id) is not int or invoice_id <= 0:
             raise CryptoPayError("Crypto Pay не вернул данные для оплаты")
-        parsed_url = urlsplit(url)
-        if parsed_url.scheme != "https" or parsed_url.netloc != "t.me":
-            raise CryptoPayError("Crypto Pay вернул неожиданный адрес оплаты")
+        url = invoice_payment_url(invoice)
         with db() as conn:
             saved = conn.execute(
                 "UPDATE balance_topups SET crypto_pay_invoice_id = ? WHERE id = ? AND status = 'pending'",
@@ -87,10 +116,7 @@ async def check_crypto_pay_invoices(bot: Bot, client: httpx.AsyncClient) -> None
         ).fetchall()
     for offset in range(0, len(topups), 100):
         pending = {row["crypto_pay_invoice_id"]: row for row in topups[offset:offset + 100]}
-        result = await crypto_pay_request(client, "getInvoices", invoice_ids=",".join(map(str, pending)))
-        invoices = result.get("items") if isinstance(result, dict) else result
-        if not isinstance(invoices, list):
-            raise CryptoPayError("Crypto Pay вернул неожиданный список счетов")
+        invoices = await get_crypto_pay_invoices(client, pending)
         for invoice in invoices:
             if not isinstance(invoice, dict) or type(invoice.get("invoice_id")) is not int:
                 continue

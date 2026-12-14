@@ -41,7 +41,7 @@ def topup_history_page(
         pages = max(1, (total + size - 1) // size)
         page = min(max(page, 1), pages)
         rows = conn.execute(
-            f"""SELECT id, user_id, amount, method, status, created_at FROM balance_topups
+            f"""SELECT id, user_id, amount, method, status, created_at, crypto_pay_invoice_id FROM balance_topups
                 WHERE {where} ORDER BY id DESC LIMIT ? OFFSET ?""", (*params, size, (page - 1) * size),
         ).fetchall()
     text = [f"<b>{title}</b>", f"Страница {page}/{pages} · всего {total}" if rows else "Пополнений пока нет."]
@@ -51,9 +51,11 @@ def topup_history_page(
         status = html.escape(TOPUP_STATUSES.get(row["status"], row["status"]))
         date = html.escape(row["created_at"][:10])
         client = f" · клиент <code>{row['user_id']}</code>" if user_id is None else ""
-        text.append(f"<b>#{row['id']} · {row['amount']} ₽</b> · {status}\n{method} · {date}{client}")
+        text.append(f"<b>П-{row['id']} · {row['amount']} ₽</b> · {status}\n{method} · {date}{client}")
         if user_id is None:
-            buttons.append([InlineKeyboardButton(f"Открыть #{row['id']}", callback_data=f"topupshow:{row['id']}:{kind}:{page}")])
+            buttons.append([InlineKeyboardButton(f"Открыть П-{row['id']}", callback_data=f"topupshow:{row['id']}:{kind}:{page}")])
+        elif row["method"] == "crypto_pay" and row["status"] == "pending" and row["crypto_pay_invoice_id"]:
+            buttons.append([InlineKeyboardButton(f"Оплатить П-{row['id']}", callback_data=f"mytopups:pay:{row['id']}")])
     navigation = []
     if page > 1:
         navigation.append(InlineKeyboardButton("⬅️ Назад", callback_data=f"{callback}:{page - 1}"))

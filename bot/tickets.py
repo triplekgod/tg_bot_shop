@@ -279,8 +279,8 @@ def format_tickets_list_page(rows: list[sqlite3.Row], page: int, pages: int, tot
     for row in rows:
         name = " ".join(filter(None, [row["first_name"], row["last_name"]])).strip() or "Без имени"
         last = html.escape((row["last_text"] or "без текста")[:70])
-        lines.append(f"#{row['id']} — {html.escape(name)} ({row['user_id']}): {last}")
-        keyboard_rows.append([InlineKeyboardButton(f"#{row['id']} — {name[:24]}", callback_data=f"ticket:{row['id']}")])
+        lines.append(f"О-{row['id']} — {html.escape(name)} ({row['user_id']}): {last}")
+        keyboard_rows.append([InlineKeyboardButton(f"О-{row['id']} — {name[:24]}", callback_data=f"ticket:{row['id']}")])
 
     nav_buttons: list[InlineKeyboardButton] = []
     if page > 1:
@@ -334,7 +334,7 @@ def format_ticket_history_page(rows: list[sqlite3.Row], page: int, pages: int, t
         icon = "🟢" if status == "open" else "⚪"
         keyboard_rows.append([
             InlineKeyboardButton(
-                f"{icon} #{row['id']} · {name[:18]} · {row['messages_count']} сообщ.",
+                f"{icon} О-{row['id']} · {name[:18]} · {row['messages_count']} сообщ.",
                 callback_data=f"historyticket:{row['id']}",
             )
         ])
@@ -401,7 +401,7 @@ def build_ticket_full_chat_chunks(ticket_id: int, chunk_limit: int = 3600) -> li
     status = html.escape(str(ticket["status"]))
     closed = ticket["closed_at"] or "—"
     header = (
-        f"📚 Полный чат по обращению <b>#{ticket_id}</b>\n"
+        f"📚 Полный чат по обращению <b>О-{ticket_id}</b>\n"
         f"Статус: <code>{status}</code>\n"
         f"Пользователь: {user_display_from_row(ticket)}\n"
         f"Создано: <code>{html.escape(str(ticket['created_at']))}</code>\n"
@@ -521,7 +521,7 @@ def build_ticket_detail(ticket_id: int) -> tuple[str, InlineKeyboardMarkup] | No
         keyboard = subscription_ticket_keyboard(ticket_id, int(ticket["user_id"]))
 
     text = (
-        f"Обращение <b>#{ticket_id}</b>\n"
+        f"Обращение <b>О-{ticket_id}</b>\n"
         f"Статус: <code>{html.escape(ticket['status'])}</code>\n"
         f"Пользователь: {user_display_from_row(ticket)}\n"
         f"Сообщений: <code>{messages_count}</code>\n"
@@ -588,11 +588,11 @@ def format_renewal_requests_page(rows: list[sqlite3.Row], page: int, pages: int,
             payment_line = "оплата подтверждена" if row['payment_confirmed_at'] else "ожидаем оплату"
             details_line = "реквизиты отправлены" if row['payment_details_sent_at'] else "нужно отправить реквизиты"
         lines.append(
-            f"{status_icon} #{row['ticket_id']} — {html.escape(name)} ({row['telegram_user_id']})\n"
+            f"{status_icon} О-{row['ticket_id']} — {html.escape(name)} ({row['telegram_user_id']})\n"
             f"   Срок: <code>{row['days']} дн.</code>, email: <code>{html.escape(str(email))}</code>, статус: <code>{html.escape(status)}</code>\n"
             f"   Способ: <code>{html.escape(payment_method_label(method))}</code>; реквизиты: <code>{details_line}</code>; оплата: <code>{payment_line}</code>"
         )
-        keyboard_rows.append([InlineKeyboardButton(f"{status_icon} Заявка #{row['ticket_id']} — {name[:20]}", callback_data=f"ticket:{row['ticket_id']}")])
+        keyboard_rows.append([InlineKeyboardButton(f"{status_icon} Заявка О-{row['ticket_id']} — {name[:20]}", callback_data=f"ticket:{row['ticket_id']}")])
 
     nav_buttons: list[InlineKeyboardButton] = []
     if page > 1:
@@ -791,11 +791,11 @@ def format_subscription_requests_page(rows: list[sqlite3.Row], page: int, pages:
         method = str(row["payment_method"] or "manual")
         email = row["xui_email"] or "будет создан автоматически"
         lines.append(
-            f"{status_icon} #{row['ticket_id']} — {html.escape(name)} ({row['telegram_user_id']})\n"
+            f"{status_icon} О-{row['ticket_id']} — {html.escape(name)} ({row['telegram_user_id']})\n"
             f"   Срок: <code>{row['days']} дн.</code>, email: <code>{html.escape(str(email))}</code>, статус: <code>{html.escape(status)}</code>\n"
             f"   Способ: <code>{html.escape(payment_method_label(method))}</code>"
         )
-        keyboard_rows.append([InlineKeyboardButton(f"{status_icon} Оформление #{row['ticket_id']} — {name[:20]}", callback_data=f"ticket:{row['ticket_id']}")])
+        keyboard_rows.append([InlineKeyboardButton(f"{status_icon} Оформление О-{row['ticket_id']} — {name[:20]}", callback_data=f"ticket:{row['ticket_id']}")])
     nav_buttons: list[InlineKeyboardButton] = []
     if page > 1:
         nav_buttons.append(InlineKeyboardButton("⬅️ Назад", callback_data=f"subscriptions:{page - 1}"))
@@ -914,7 +914,7 @@ def get_subscription_event_detail(source: str, record_id: int) -> Optional[str]:
     if source == "balance_transaction":
         text += f"\nДетали: <code>{html.escape(str(row['note'] or ''))}</code>"
     else:
-        text += f"\nОбращение: <code>#{record_id}</code>"
+        text += f"\nОбращение: <code>О-{record_id}</code>"
     return text
 
 
@@ -999,6 +999,13 @@ def month_word(months: int) -> str:
 
 def payment_method_label(method: Optional[str]) -> str:
     return "⭐️ Tg Stars" if str(method or "manual").lower() == "stars" else "P2P(Перевод)"
+
+
+def parse_ticket_reference(reference: str) -> int:
+    number = reference.strip().upper().removeprefix("О-").removeprefix("O-").removeprefix("#")
+    if not number.isascii() or not number.isdigit() or len(number) > 18 or int(number) < 1:
+        raise ValueError("Укажите номер обращения в формате О-123.")
+    return int(number)
 
 
 def cancel_input_button(update_id: int) -> InlineKeyboardButton:
@@ -1175,7 +1182,7 @@ ADMIN_BUTTON_BROADCAST_ALL = "📣 Рассылка всем"
 ADMIN_BUTTON_BROADCAST_ACTIVE = "📢 Рассылка активным"
 ADMIN_BUTTON_REFRESH_MENUS = "🔄 Обновить меню для всех пользователей"
 ADMIN_BUTTON_HELP = "ℹ️ Помощь"
-ADMIN_BUTTON_REQUESTS_GROUP = "📥 Заявки"
+ADMIN_BUTTON_REQUESTS_GROUP = "💳 Платежи"
 ADMIN_BUTTON_TICKETS_GROUP = "💬 Обращения"
 ADMIN_BUTTON_XUI_GROUP = "🖥 3x-ui"
 ADMIN_BUTTON_CLIENTS_GROUP = "👥 Клиенты"
@@ -1228,6 +1235,8 @@ def balance_keyboard() -> InlineKeyboardMarkup:
         buttons.append([InlineKeyboardButton("🪙 Пополнить через Crypto Pay", callback_data="balance:crypto_pay")])
     if CRYPTO_TOPUP_ENABLED:
         buttons.append([InlineKeyboardButton("₿ Пополнить криптовалютой", callback_data="balance:crypto")])
+    if STARS_PAYMENTS_ENABLED and STARS_PRICE_PER_MONTH > 0:
+        buttons.append([InlineKeyboardButton("⭐ Оплатить подписку через Stars", callback_data="starsbuy:start")])
     buttons.append([InlineKeyboardButton("🧾 История пополнений", callback_data="mytopups:list:1")])
     return InlineKeyboardMarkup(buttons)
 
@@ -1272,7 +1281,7 @@ def admin_main_keyboard() -> ReplyKeyboardMarkup:
 
 def admin_section_keyboard(section: str, user_id: Optional[int] = None) -> ReplyKeyboardMarkup:
     sections = {
-        "requests": [[ADMIN_BUTTON_TOPUPS], [ADMIN_BUTTON_SUBSCRIPTION_EVENTS], [ADMIN_BUTTON_SUBSCRIPTION_REQUESTS, ADMIN_BUTTON_RENEW_REQUESTS]],
+        "requests": [[ADMIN_BUTTON_TOPUPS], [ADMIN_BUTTON_SUBSCRIPTION_EVENTS]],
         "tickets": [[ADMIN_BUTTON_TICKETS, ADMIN_BUTTON_HISTORY], [ADMIN_BUTTON_NEW_CLIENT_MESSAGES]],
         "xui": [[ADMIN_BUTTON_XUI_STATUS, ADMIN_BUTTON_INBOUNDS], [ADMIN_BUTTON_RENEW]],
         "clients": [[ADMIN_BUTTON_USERS, ADMIN_BUTTON_CLIENTS]],
