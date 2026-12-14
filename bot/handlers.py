@@ -3,7 +3,6 @@ from collections.abc import Awaitable
 from weakref import WeakValueDictionary
 
 from telegram import Bot, LinkPreviewOptions
-from telegram.error import BadRequest
 from telegram.ext import BaseUpdateProcessor, TypeHandler
 
 from .backup import run_daily_backups
@@ -110,79 +109,17 @@ class MenuScreen:
     def message_ids(self) -> list[int]:
         return self.context.chat_data.get("menu_screen_ids", [])
 
-    async def track(self, message_id: int, replaced_keyboard_id: Optional[int] = None) -> None:
+    def track(self, message_id: int) -> None:
         chat_data = self.context.chat_data
-        previous_ids = self.message_ids
-        if chat_data.get("menu_screen_update") == self.update.update_id:
-            if message_id not in previous_ids:
-                previous_ids.append(message_id)
-            obsolete_ids = set()
-        else:
+        if chat_data.get("menu_screen_update") != self.update.update_id:
             chat_data["menu_screen_ids"] = [message_id]
             chat_data["menu_screen_update"] = self.update.update_id
-            obsolete_ids = set(previous_ids)
+        elif message_id not in self.message_ids:
+            self.message_ids.append(message_id)
 
-        if replaced_keyboard_id is not None:
-            obsolete_ids.add(replaced_keyboard_id)
-            if replaced_keyboard_id in self.message_ids:
-                self.message_ids.remove(replaced_keyboard_id)
-        # Inline menus need the previous message that carries the bottom keyboard.
-        obsolete_ids.discard(chat_data.get("menu_keyboard_id"))
-        obsolete_ids.discard(message_id)
-        if 1 < len(obsolete_ids) <= 100:
-            try:
-                await self.context.bot.delete_messages(self.message.chat_id, sorted(obsolete_ids))
-                return
-            except TelegramError:
-                pass
-        for previous_id in obsolete_ids:
-            try:
-                await self.context.bot.delete_message(self.message.chat_id, previous_id)
-            except TelegramError:
-                # A message that is too old to delete can still lose its inline buttons.
-                try:
-                    await self.context.bot.edit_message_reply_markup(
-                        chat_id=self.message.chat_id, message_id=previous_id, reply_markup=None,
-                    )
-                except TelegramError:
-                    pass
-
-    async def reply_text(self, text: str, *, new_message: bool = False, **kwargs) -> None:
-        chat_data = self.context.chat_data
-        markup = kwargs.get("reply_markup")
-        inline_id = chat_data.get("menu_editable_id")
-        if (
-            not new_message
-            and (markup is None or isinstance(markup, InlineKeyboardMarkup))
-            and inline_id is not None
-            and self.message_ids == [inline_id]
-            and chat_data.get("menu_screen_update") != self.update.update_id
-        ):
-            try:
-                await self.context.bot.edit_message_text(
-                    chat_id=self.message.chat_id, message_id=inline_id, text=text, **kwargs,
-                )
-            except BadRequest as exc:
-                if "message is not modified" in str(exc).lower():
-                    await self.track(inline_id)
-                    return
-                # The old screen may have been deleted. Send a new one below.
-            else:
-                await self.track(inline_id)
-                return
-
+    async def reply_text(self, text: str, **kwargs) -> None:
         sent = await self.message.reply_text(text, **kwargs, do_quote=False)
-        replaced_keyboard_id = None
-        if isinstance(markup, ReplyKeyboardMarkup):
-            replaced_keyboard_id = chat_data.get("menu_keyboard_id")
-            chat_data["menu_keyboard_id"] = sent.message_id
-        chat_data["menu_editable_id"] = sent.message_id if not new_message and (markup is None or isinstance(markup, InlineKeyboardMarkup)) else None
-        await self.track(sent.message_id, replaced_keyboard_id)
-
-    async def edit_text(self, *args, **kwargs) -> None:
-        await self.update.callback_query.edit_message_text(*args, **kwargs)
-        if self.message.message_id in self.message_ids:
-            await self.track(self.message.message_id)
+        self.track(sent.message_id)
 
     def remove_menu_press(self) -> None:
         if self.message.chat.type == "private":
@@ -695,7 +632,7 @@ async def process_client_renewal_payment_choice(
         if not spend_balance(user.id, cost, f"Продление на {months} мес."):
             await screen.reply_text("Баланс изменился, средств уже недостаточно. Проверьте его и повторите попытку.", reply_markup=client_main_keyboard())
             return
-        await screen.reply_text(f"✅ Подписка продлена на {renew_days} дн. Списано {cost} ₽. Остаток: {balance_of(user.id)} ₽.", reply_markup=client_main_keyboard(), new_message=True)
+        await screen.reply_text(f"✅ Подписка продлена на {renew_days} дн. Списано {cost} ₽. Остаток: {balance_of(user.id)} ₽.", reply_markup=client_main_keyboard())
         context.application.create_task(notify_admins_about_balance_subscription_operation(
             context, user, "renewal", months, renew_days, cost, xui_email,
         ), update=update)
@@ -1005,7 +942,6 @@ async def process_client_subscription_payment_choice(
             f"✅ Подписка создана на {days} дн. Списано {cost} ₽. Остаток: {balance_of(user.id)} ₽.{link_text}",
             reply_markup=client_main_keyboard(),
             link_preview_options=LinkPreviewOptions(is_disabled=True),
-            new_message=True,
         )
         context.application.create_task(notify_admins_about_balance_subscription_operation(
             context, user, "subscription", months, days, cost, str(result.get("email") or email),
@@ -1392,18 +1328,6 @@ async def finalize_subscription_ticket(update: Update, context: ContextTypes.DEF
     if errors:
         admin_text += "\n\n⚠️ Детали:\n" + "\n".join(f"• {html.escape(str(e))}" for e in errors[:5])
 
-    if update.callback_query and update.callback_query.message:
-        try:
-            await update.callback_query.edit_message_text(
-                admin_text,
-                parse_mode=ParseMode.HTML,
-                reply_markup=None,
-            )
-        except TelegramError:
-            try:
-                await update.callback_query.edit_message_reply_markup(reply_markup=None)
-            except TelegramError:
-                pass
     await source_message.reply_text(admin_text, parse_mode=ParseMode.HTML, reply_markup=admin_main_keyboard())
 
 
@@ -1680,7 +1604,7 @@ async def handle_client_menu_button(update: Update, context: ContextTypes.DEFAUL
         sent_ids = await send_subscription_welcome_messages(context, user.id)
         if sent_ids:
             for message_id in sent_ids:
-                await screen.track(message_id)
+                screen.track(message_id)
             await screen.reply_text("📘 Инструкции по подключению отправлены выше.")
         else:
             await screen.reply_text("Не удалось отправить инструкции. Обратитесь в поддержку.")
@@ -1727,7 +1651,6 @@ async def handle_client_menu_button(update: Update, context: ContextTypes.DEFAUL
                 "Оплатите счёт в USDT или GRAM через Crypto Pay в течение 30 минут. Баланс пополнится автоматически.",
                 parse_mode=ParseMode.HTML,
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Оплатить через Crypto Pay", url=payment_url)]]),
-                new_message=True,
             )
             return True
         topup_id = create_balance_topup(user.id, amount, method)
@@ -1748,7 +1671,6 @@ async def handle_client_menu_button(update: Update, context: ContextTypes.DEFAUL
                 f"Заявка на пополнение П-{topup_id}: <b>{amount} ₽</b>.\n\n"
                 "Дождитесь реквизитов от администратора. После перевода появится кнопка подтверждения.",
                 parse_mode=ParseMode.HTML,
-                new_message=True,
             ),
             *(notify_admin(admin_id) for admin_id in get_admin_ids_for_notification("payments")),
         )
@@ -2816,7 +2738,7 @@ async def preview_subscription_messages(screen: MenuScreen, context: ContextType
                 from_chat_id=int(row["source_chat_id"]),
                 message_id=int(row["source_message_id"]),
             )
-            await screen.track(copied.message_id)
+            screen.track(copied.message_id)
         except TelegramError as exc:
             await screen.reply_text(f"Не удалось показать сообщение #{row['id']}: {exc}")
 
@@ -3143,7 +3065,7 @@ async def topups_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 async def show_topups_page(screen: MenuScreen, kind: str, page: int) -> None:
     text, keyboard = topup_history_page(page, kind=kind)
-    await screen.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=keyboard, new_message=True)
+    await screen.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
 
 @require_admin
 async def clients_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -4149,7 +4071,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await show_client_balance(screen, user.id)
         elif operation == "list" and page.isdecimal() and len(page) <= 10:
             text, keyboard = topup_history_page(int(page), user_id=user.id)
-            await screen.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=keyboard, new_message=True)
+            await screen.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
         elif operation == "pay" and page.isdecimal() and len(page) <= 18 and CRYPTO_PAY_API_TOKEN:
             topup = get_balance_topup(int(page))
             if not (topup and topup["user_id"] == user.id and topup["status"] == "pending"
@@ -4163,7 +4085,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             back = [InlineKeyboardButton("⬅️ К пополнениям", callback_data="mytopups:list:1")]
             buttons = [[InlineKeyboardButton("Оплатить через Crypto Pay", url=url)], back] if url else [back]
             text = f"Пополнение П-{topup['id']} на {topup['amount']} ₽." if url else "Счёт уже оплачен или истёк."
-            await screen.reply_text(text, reply_markup=InlineKeyboardMarkup(buttons), new_message=True)
+            await screen.reply_text(text, reply_markup=InlineKeyboardMarkup(buttons))
         return
 
     if action == "subscription" and value.startswith("reset-name:"):
@@ -4845,7 +4767,6 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             details,
             parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup(buttons),
-            new_message=True,
         )
         return
 
@@ -4874,7 +4795,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         rows, page, pages = list_open_tickets(page)
         total = count_open_tickets()
         text, keyboard = format_tickets_list_page(rows, page, pages, total)
-        await screen.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
+        await screen.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
 
     elif action == "history":
         try:
@@ -4884,7 +4805,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             return
         rows, page, pages, total = list_all_tickets(page)
         text, keyboard = format_ticket_history_page(rows, page, pages, total)
-        await screen.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
+        await screen.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
 
     elif action == "historyticket":
         try:
@@ -4896,7 +4817,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         if not chunks:
             await screen.reply_text("Обращение не найдено.")
             return
-        await screen.edit_text(chunks[0], parse_mode=ParseMode.HTML)
+        await screen.reply_text(chunks[0], parse_mode=ParseMode.HTML)
         for chunk in chunks[1:]:
             await screen.reply_text(chunk, parse_mode=ParseMode.HTML)
 
@@ -4911,7 +4832,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await screen.reply_text("Обращение не найдено.")
             return
         text, keyboard = detail
-        await screen.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
+        await screen.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
 
     elif action == "renewals":
         try:
@@ -4921,7 +4842,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             return
         rows, page, pages, total = list_renewal_requests(page)
         text, keyboard = format_renewal_requests_page(rows, page, pages, total)
-        await screen.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
+        await screen.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
 
     elif action == "subscriptions":
         try:
@@ -4931,7 +4852,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             return
         rows, page, pages, total = list_subscription_requests(page)
         text, keyboard = format_subscription_requests_page(rows, page, pages, total)
-        await screen.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
+        await screen.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
 
     elif action == "subevent":
         try:
@@ -4948,7 +4869,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         if source in {"renewal_request", "subscription_request"}:
             buttons.append([InlineKeyboardButton(f"Открыть обращение О-{record_id}", callback_data=f"ticket:{record_id}")])
         buttons.append([InlineKeyboardButton("⬅️ К списку", callback_data=f"subevents:{page}")])
-        await screen.edit_text(
+        await screen.reply_text(
             text,
             parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup(buttons),
@@ -4962,7 +4883,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             return
         rows, page, pages, total = list_subscription_events(page)
         text, keyboard = format_subscription_events_page(rows, page, pages, total)
-        await screen.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
+        await screen.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
 
     elif action == "submsgrecord":
         clear_subscription_welcome_messages()
@@ -5205,7 +5126,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await screen.reply_text("В 3x-ui не найдено клиентов.")
             return
         text, keyboard = format_xui_clients_page(clients, page)
-        await screen.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
+        await screen.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
 
     elif action == "reply":
         try:
